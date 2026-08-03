@@ -1,0 +1,39 @@
+export function formatDate(value, options = {}) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  return new Intl.DateTimeFormat("en-GB", {
+    day: "numeric",
+    month: "short",
+    year: options.year === false ? undefined : "numeric",
+  }).format(date);
+}
+
+export function daysUntil(value) {
+  if (!value) return null;
+  const today = new Date("2026-08-03T00:00:00Z");
+  const target = new Date(value);
+  return Math.ceil((target - today) / 86400000);
+}
+
+export function initials(name = "") {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0])
+    .join("")
+    .toUpperCase();
+}
+
+export function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+export function labelFor(value = "") {
+  const spaced = value
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[-_]/g, " ")
+    .toLowerCase();
+  return spaced.replace(/^./, (letter) => letter.toUpperCase());
+}

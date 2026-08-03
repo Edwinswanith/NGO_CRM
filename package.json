@@ -1,0 +1,41 @@
+{
+  "name": "connected-growth-platform",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --env-file=.env.local server/index.mjs",
+    "start": "NODE_ENV=production node --env-file=.env.local server/index.mjs",
+    "build": "vite build && node scripts/prepare-sites-build.mjs",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:demo-data": "node --env-file=.env.local --test tests/demo-data.test.mjs",
+    "test:integration": "node --env-file=.env.local --test tests/integration/*.test.mjs",
+    "test:vercel": "node --test tests/vercel-config.test.mjs",
+    "test:all": "npm run test && npm run test:demo-data && npm run test:integration && npm run build && npm run test:sites && npm run test:vercel",
+    "cleanup:qa": "node --env-file=.env.local scripts/cleanup-persona-qa.mjs",
+    "seed": "node --env-file=.env.local server/seed.mjs",
+    "test:sites": "node --test tests/sites-worker.test.mjs"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^5.3.0",
+    "@phosphor-icons/react": "^2.1.10",
+    "@vitejs/plugin-react": "5.0.4",
+    "express": "^5.2.1",
+    "mongodb": "^7.5.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "react-router-dom": "^7.14.0",
+    "vite": "6.4.2",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "jsdom": "^29.1.1",
+    "prettier": "^3.9.6",
+    "supertest": "^7.2.2",
+    "vitest": "^4.1.10"
+  }
+}
