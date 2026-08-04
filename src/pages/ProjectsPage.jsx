@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Briefcase,
+  CalendarDots,
   ChartLineUp,
   Flag,
   Plus,
@@ -62,6 +63,8 @@ export function ProjectsPage({ currentUser, showToast }) {
         nextMilestone: "Project kickoff",
         nextMilestoneDate: payload.startDate,
         workstreams: [],
+        planItems: [],
+        planHealth: "On track",
       });
       setCreateOpen(false);
       showToast(`${result.data.name} was created`);
@@ -212,6 +215,16 @@ export function ProjectsPage({ currentUser, showToast }) {
             },
           ]}
           onRowClick={(row) => navigate(`/projects/${row._id}`)}
+          rowActions={(row) => (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={CalendarDots}
+              onClick={() => navigate(`/projects/${row._id}?view=plan`)}
+            >
+              Gantt plan
+            </Button>
+          )}
         />
       </SectionCard>
       <RecordForm

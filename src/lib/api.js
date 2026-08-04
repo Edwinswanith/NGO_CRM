@@ -27,6 +27,25 @@ export async function api(path, options = {}) {
   return payload;
 }
 
+export async function downloadReportPdf(id, filename = "report.pdf") {
+  const response = await fetch(`/api/reports/${id}/export`, {
+    headers: { "x-user-id": getSelectedUserId() },
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(payload.error || "The report could not be downloaded");
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export const resources = {
   list: (resource, params = {}) => {
     const query = new URLSearchParams(

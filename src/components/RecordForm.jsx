@@ -84,9 +84,14 @@ export function RecordForm({
               {field.label}
               {field.required && <i aria-hidden="true">*</i>}
             </span>
-            {field.type === "select" ? (
+            {field.type === "select" || field.type === "multiselect" ? (
               <select
-                value={values[field.key] ?? ""}
+                multiple={field.type === "multiselect"}
+                value={
+                  field.type === "multiselect"
+                    ? values[field.key] || []
+                    : (values[field.key] ?? "")
+                }
                 aria-invalid={Boolean(errors[field.key])}
                 aria-describedby={
                   errors[field.key]
@@ -95,14 +100,22 @@ export function RecordForm({
                       ? `field-${field.key}-help`
                       : undefined
                 }
-                onChange={(event) =>
+                onChange={(event) => {
+                  const value =
+                    field.type === "multiselect"
+                      ? [...event.target.selectedOptions].map(
+                          (option) => option.value,
+                        )
+                      : event.target.value;
                   setValues((current) => ({
                     ...current,
-                    [field.key]: event.target.value,
-                  }))
-                }
+                    [field.key]: value,
+                  }));
+                }}
               >
-                <option value="">Select</option>
+                {field.type !== "multiselect" && (
+                  <option value="">Select</option>
+                )}
                 {field.options.map((option) => (
                   <option
                     key={typeof option === "string" ? option : option.value}

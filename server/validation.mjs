@@ -7,6 +7,31 @@ const optionalDate = dateish.nullish();
 const id = z.string().trim().min(2).max(120);
 const text = z.string().trim().min(1).max(300);
 
+const planItemSchema = z
+  .object({
+    id: z.string().trim().min(2).max(120).optional(),
+    name: text,
+    kind: z.enum(["Workstream", "Deliverable", "Milestone"]),
+    workstream: z.string().trim().min(1).max(160),
+    ownerId: id,
+    startDate: dateish,
+    endDate: dateish,
+    status: z.enum([
+      "Planned",
+      "In progress",
+      "At risk",
+      "Blocked",
+      "Complete",
+    ]),
+    progress: z.number().min(0).max(100),
+    dependencyIds: z.array(id).max(20).default([]),
+    reportable: z.boolean().default(true),
+  })
+  .refine((item) => item.endDate >= item.startDate, {
+    message: "End date cannot be before the start date",
+    path: ["endDate"],
+  });
+
 const schemas = {
   organisations: z
     .object({
@@ -139,4 +164,8 @@ export function validateCreate(resource, input) {
 
 export function validatePatch(input) {
   return fallback.parse(input);
+}
+
+export function validatePlanItem(input) {
+  return planItemSchema.parse(input);
 }

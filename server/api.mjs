@@ -1,11 +1,54 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
+import PDFDocument from "pdfkit";
 import { resourceCatalog, resourceNames, can } from "./catalog.mjs";
-import { validateCreate, validatePatch } from "./validation.mjs";
+import {
+  validateCreate,
+  validatePatch,
+  validatePlanItem,
+} from "./validation.mjs";
+import {
+  calculateReportReadiness,
+  canApproveReport,
+  generateReportSections,
+  normaliseDraftSections,
+  resolveReportSources,
+  sourceDisplayName,
+} from "./reporting.mjs";
 
 const escapeRegex = (value = "") =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const idFor = (resource) => `${resource.slice(0, 4)}-${randomUUID()}`;
+
+function planDerivedFields(items = []) {
+  const deliveryItems = items.filter((item) => item.kind !== "Milestone");
+  const progress = deliveryItems.length
+    ? Math.round(
+        deliveryItems.reduce(
+          (total, item) => total + Number(item.progress || 0),
+          0,
+        ) / deliveryItems.length,
+      )
+    : 0;
+  const planHealth = items.some((item) => item.status === "Blocked")
+    ? "Blocked"
+    : items.some((item) => item.status === "At risk")
+      ? "At risk"
+      : "On track";
+  const nextMilestone = items
+    .filter((item) => item.kind === "Milestone" && item.status !== "Complete")
+    .sort((a, b) => new Date(a.startDate) - new Date(b.startDate))[0];
+  return {
+    progress,
+    planHealth,
+    ...(nextMilestone
+      ? {
+          nextMilestone: nextMilestone.name,
+          nextMilestoneDate: nextMilestone.startDate,
+        }
+      : {}),
+  };
+}
 
 function cleanForWrite(value) {
   if (Array.isArray(value)) return value.map(cleanForWrite);
@@ -16,6 +59,135 @@ function cleanForWrite(value) {
       .filter(([key]) => !["_id", "seedTag"].includes(key))
       .map(([key, item]) => [key, cleanForWrite(item)]),
   );
+}
+
+function reportFilename(report) {
+  const safeName = String(report.name || "report")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "");
+  return `${safeName || "report"}-v${report.version || 1}.pdf`;
+}
+
+function buildReportPdf(report, users, sources) {
+  return new Promise((resolve, reject) => {
+    const document = new PDFDocument({
+      size: "A4",
+      margin: 54,
+      info: {
+        Title: report.name,
+        Author: "Connected Growth Lab",
+        Subject: `${report.type} report for ${report.reportingPeriod}`,
+      },
+    });
+    const chunks = [];
+    const userById = new Map(users.map((user) => [user._id, user]));
+    document.on("data", (chunk) => chunks.push(chunk));
+    document.on("end", () => resolve(Buffer.concat(chunks)));
+    document.on("error", reject);
+
+    document
+      .fillColor("#0b1d3a")
+      .font("Helvetica-Bold")
+      .fontSize(10)
+      .text("CONNECTED GROWTH LAB");
+    document.moveDown(1.5);
+    document.fontSize(24).text(report.name);
+    document.moveDown(0.35);
+    document
+      .fillColor("#53647d")
+      .font("Helvetica")
+      .fontSize(10)
+      .text(
+        `${report.type} report  •  ${report.reportingPeriod}  •  Version ${report.version || 1}`,
+      );
+    document.moveDown(0.4);
+    document.text(
+      `Audience: ${report.audience || "Named stakeholders"}  •  Status: ${report.status}`,
+    );
+    if (!["Approved", "Submitted"].includes(report.status)) {
+      document.moveDown(1);
+      document
+        .fillColor("#a64b3c")
+        .font("Helvetica-Bold")
+        .text("DRAFT — NOT YET APPROVED");
+    }
+
+    document.moveDown(1.5);
+    for (const section of report.sections || []) {
+      if (document.y > 700) document.addPage();
+      document
+        .fillColor("#0b1d3a")
+        .font("Helvetica-Bold")
+        .fontSize(15)
+        .text(section.name);
+      document.moveDown(0.35);
+      document
+        .fillColor("#17243b")
+        .font("Helvetica")
+        .fontSize(10.5)
+        .text(
+          section.narrative ||
+            "This section has not yet been drafted. Return to the report workspace to complete it.",
+          { lineGap: 3 },
+        );
+      document.moveDown(0.45);
+      document
+        .fillColor("#66758b")
+        .fontSize(8.5)
+        .text(
+          `Section owner: ${userById.get(section.ownerId)?.name || section.ownerId || "Unassigned"}  •  Workflow: ${section.status || "Preparing"}`,
+        );
+      document.moveDown(1.25);
+    }
+
+    if (document.y > 620) document.addPage();
+    document
+      .fillColor("#0b1d3a")
+      .font("Helvetica-Bold")
+      .fontSize(15)
+      .text("Source register");
+    document.moveDown(0.5);
+    if (!sources.length) {
+      document
+        .fillColor("#66758b")
+        .font("Helvetica")
+        .fontSize(9)
+        .text("No source records are linked to this report.");
+    } else {
+      for (const source of sources) {
+        document
+          .fillColor("#17243b")
+          .font("Helvetica-Bold")
+          .fontSize(9)
+          .text(sourceDisplayName(source), { continued: true })
+          .font("Helvetica")
+          .fillColor("#66758b")
+          .text(
+            `  •  ${source.sourceType}  •  ${source.status || "Linked"}  •  ${source._id}`,
+          );
+        document.moveDown(0.35);
+      }
+    }
+
+    if (report.approvedBy) {
+      document.moveDown(1.25);
+      document
+        .fillColor("#0b1d3a")
+        .font("Helvetica-Bold")
+        .fontSize(11)
+        .text("Approval record");
+      document
+        .fillColor("#53647d")
+        .font("Helvetica")
+        .fontSize(9)
+        .text(
+          `Approved by ${userById.get(report.approvedBy)?.name || report.approvedBy} on ${new Date(report.approvedAt).toLocaleDateString("en-GB")}.`,
+        );
+    }
+
+    document.end();
+  });
 }
 
 async function actorFrom(req, db) {
@@ -348,6 +520,70 @@ export function createApiRouter(db) {
     if (resource === "tasks" && action === "complete") {
       update = { status: "Completed", completedAt: new Date() };
       summary = "Task completed";
+    } else if (resource === "projects" && action === "save-plan-item") {
+      const parsed = validatePlanItem(req.body);
+      const itemId = parsed.id || `plan-${randomUUID()}`;
+      if (parsed.dependencyIds.includes(itemId)) {
+        return res
+          .status(400)
+          .json({ error: "A plan item cannot depend on itself" });
+      }
+      const planItems = existing.planItems || [];
+      const knownIds = new Set(planItems.map((item) => item.id));
+      const unknownDependency = parsed.dependencyIds.find(
+        (dependencyId) => !knownIds.has(dependencyId),
+      );
+      if (unknownDependency) {
+        return res.status(400).json({
+          error: `Dependency ${unknownDependency} is not part of this project plan`,
+        });
+      }
+      const now = new Date();
+      const previous = planItems.find((item) => item.id === itemId);
+      const nextItem = {
+        ...parsed,
+        id: itemId,
+        createdAt: previous?.createdAt || now,
+        createdBy: previous?.createdBy || actor._id,
+        updatedAt: now,
+        updatedBy: actor._id,
+      };
+      const nextPlanItems = previous
+        ? planItems.map((item) => (item.id === itemId ? nextItem : item))
+        : [...planItems, nextItem];
+      update = {
+        planItems: nextPlanItems,
+        ...planDerivedFields(nextPlanItems),
+      };
+      summary = previous
+        ? "Project plan item updated"
+        : "Project plan item added";
+    } else if (resource === "projects" && action === "baseline-plan") {
+      const items = existing.planItems || [];
+      if (!items.length) {
+        return res
+          .status(409)
+          .json({ error: "Add project plan items before creating a baseline" });
+      }
+      const version = Number(existing.planBaseline?.version || 0) + 1;
+      update = {
+        planBaseline: {
+          version,
+          createdAt: new Date(),
+          createdBy: actor._id,
+          itemCount: items.length,
+          items: items.map((item) => ({
+            id: item.id,
+            name: item.name,
+            startDate: item.startDate,
+            endDate: item.endDate,
+            status: item.status,
+            progress: item.progress,
+            dependencyIds: item.dependencyIds || [],
+          })),
+        },
+      };
+      summary = `Project plan baseline v${version} created`;
     } else if (resource === "evidence" && action === "verify") {
       update = {
         status: "Verified",
@@ -391,19 +627,127 @@ export function createApiRouter(db) {
         renewedBy: actor._id,
       };
       summary = "Membership renewed and a new period created";
-    } else if (resource === "reports" && action === "approve") {
-      if (existing.sections?.some((section) => section.blocker)) {
+    } else if (resource === "reports" && action === "set-sources") {
+      const sources = Array.isArray(req.body.sources)
+        ? [
+            ...new Set(
+              req.body.sources.filter((item) => typeof item === "string"),
+            ),
+          ]
+        : [];
+      const nextReport = { ...existing, sources };
+      update = {
+        sources,
+        readiness: calculateReportReadiness(nextReport),
+        generationStage: sources.length ? "sources" : "setup",
+      };
+      summary = `${sources.length} report source${sources.length === 1 ? "" : "s"} saved`;
+    } else if (resource === "reports" && action === "generate") {
+      const sources = await resolveReportSources(db, existing.sources || []);
+      if (!sources.length) {
         return res.status(409).json({
-          error: "Resolve all report readiness blockers before approval",
+          error: "Link source records before generating the report draft",
         });
       }
+      const sections = generateReportSections(existing, sources, actor._id);
+      const nextReport = { ...existing, sections };
+      update = {
+        sections,
+        readiness: calculateReportReadiness(nextReport),
+        status: "Draft",
+        generationStage: "draft",
+        generatedAt: new Date(),
+        generatedBy: actor._id,
+      };
+      summary = "Reviewable report draft generated from linked CRM sources";
+    } else if (resource === "reports" && action === "save-draft") {
+      if (["Approved", "Submitted"].includes(existing.status)) {
+        return res.status(409).json({
+          error: "Approved reports must be reopened before editing",
+        });
+      }
+      if (!Array.isArray(req.body.sections) || !req.body.sections.length) {
+        return res.status(400).json({ error: "Report sections are required" });
+      }
+      const sections = normaliseDraftSections(
+        req.body.sections,
+        existing.sections || [],
+      );
+      const nextReport = { ...existing, sections };
+      update = {
+        sections,
+        readiness: calculateReportReadiness(nextReport),
+        status: "In review",
+        generationStage: "review",
+        draftSavedAt: new Date(),
+        draftSavedBy: actor._id,
+      };
+      summary = "Report draft saved for human review";
+    } else if (resource === "reports" && action === "resolve-blocker") {
+      const note = String(req.body.note || "").trim();
+      if (note.length < 8) {
+        return res.status(400).json({
+          error: "Add a short resolution note before clearing this blocker",
+        });
+      }
+      const sectionId = String(req.body.sectionId || "");
+      let matched = false;
+      const sections = (existing.sections || []).map((section, index) => {
+        const id =
+          section.id ||
+          `section-${String(section.name || index + 1)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/(^-|-$)/g, "")}`;
+        if (id !== sectionId) return { ...section, id };
+        matched = true;
+        return {
+          ...section,
+          id,
+          blocker: null,
+          resolutionNote: note,
+          resolvedAt: new Date(),
+          resolvedBy: actor._id,
+          readiness: Math.max(section.readiness || 0, 90),
+          status: String(section.narrative || "").trim()
+            ? "Draft ready"
+            : "Ready to draft",
+        };
+      });
+      if (!matched)
+        return res.status(404).json({ error: "Report section not found" });
+      const nextReport = { ...existing, sections };
+      update = {
+        sections,
+        readiness: calculateReportReadiness(nextReport),
+      };
+      summary = "Readiness blocker resolved with a named audit note";
+    } else if (resource === "reports" && action === "approve") {
+      const approvalError = canApproveReport(existing);
+      if (approvalError) return res.status(409).json({ error: approvalError });
       update = {
         status: "Approved",
         approvedAt: new Date(),
         approvedBy: actor._id,
+        readiness: 100,
+        generationStage: "export",
         version: (existing.version ?? 0) + 1,
       };
       summary = "Report approved by named reviewer";
+    } else if (resource === "reports" && action === "submit") {
+      if (existing.status !== "Approved") {
+        return res.status(409).json({
+          error: "Approve the report before marking it as submitted",
+        });
+      }
+      update = {
+        status: "Submitted",
+        submittedAt: new Date(),
+        submittedBy: actor._id,
+        readiness: 100,
+        generationStage: "export",
+      };
+      summary = "Report marked as submitted and retained in the audit trail";
     } else if (resource === "automations" && action === "toggle") {
       update = { status: existing.status === "Active" ? "Paused" : "Active" };
       summary = `Automation ${update.status.toLowerCase()}`;
@@ -433,6 +777,39 @@ export function createApiRouter(db) {
       { previousStatus: existing.status, nextStatus: result.status },
     );
     res.json({ data: result, message: summary });
+  });
+
+  router.get("/reports/:id/export", async (req, res) => {
+    const actor = await actorFrom(req, db);
+    if (!can(actor.role, "read", "reports"))
+      return res.status(403).json({ error: "Not permitted" });
+    const report = await db.collection("reports").findOne({
+      _id: req.params.id,
+      archived: { $ne: true },
+    });
+    if (!report) return res.status(404).json({ error: "Record not found" });
+    const [users, sources] = await Promise.all([
+      db.collection("users").find({}).toArray(),
+      resolveReportSources(db, report.sources || []),
+    ]);
+    const pdf = await buildReportPdf(report, users, sources);
+    await recordAudit(
+      db,
+      actor,
+      "reports.export",
+      "reports",
+      report._id,
+      "Report PDF exported",
+      { status: report.status, version: report.version },
+    );
+    res
+      .status(200)
+      .set({
+        "content-type": "application/pdf",
+        "content-disposition": `attachment; filename="${reportFilename(report)}"`,
+        "content-length": String(pdf.length),
+      })
+      .send(pdf);
   });
 
   return router;

@@ -134,6 +134,71 @@ describe("connected MongoDB API", { concurrency: false }, () => {
     assert.equal(audit.actorId, "usr-maya");
   });
 
+  test("persists Gantt plan items, dependencies and versioned baselines", async () => {
+    const created = await request(app)
+      .post("/api/projects/proj-diagnostic/actions/save-plan-item")
+      .set(as("usr-maya"))
+      .send({
+        name: "Clinical adoption decision",
+        kind: "Milestone",
+        workstream: "Clinical pathway",
+        ownerId: "usr-maya",
+        startDate: "2026-09-10",
+        endDate: "2026-09-10",
+        status: "Planned",
+        progress: 0,
+        dependencyIds: ["plan-evidence"],
+        reportable: true,
+      })
+      .expect(200);
+    const newItem = created.body.data.planItems.find(
+      (item) => item.name === "Clinical adoption decision",
+    );
+    assert.ok(newItem.id.startsWith("plan-"));
+    assert.deepEqual(newItem.dependencyIds, ["plan-evidence"]);
+
+    const updated = await request(app)
+      .post("/api/projects/proj-diagnostic/actions/save-plan-item")
+      .set(as("usr-maya"))
+      .send({
+        id: newItem.id,
+        name: newItem.name,
+        kind: newItem.kind,
+        workstream: newItem.workstream,
+        ownerId: newItem.ownerId,
+        startDate: "2026-09-11",
+        endDate: "2026-09-11",
+        status: "In progress",
+        progress: 50,
+        dependencyIds: newItem.dependencyIds,
+        reportable: true,
+      })
+      .expect(200);
+    assert.equal(
+      updated.body.data.planItems.find((item) => item.id === newItem.id)
+        .progress,
+      50,
+    );
+
+    const baseline = await request(app)
+      .post("/api/projects/proj-diagnostic/actions/baseline-plan")
+      .set(as("usr-maya"))
+      .send({})
+      .expect(200);
+    assert.equal(baseline.body.data.planBaseline.version, 2);
+    assert.equal(
+      baseline.body.data.planBaseline.itemCount,
+      baseline.body.data.planItems.length,
+    );
+    assert.equal(baseline.body.data.planBaseline.createdBy, "usr-maya");
+
+    await request(app)
+      .post("/api/projects/proj-diagnostic/actions/baseline-plan")
+      .set(as("usr-eleanor"))
+      .send({})
+      .expect(403);
+  });
+
   test("verifies evidence and updates the connected output", async () => {
     const result = await request(app)
       .post("/api/evidence/ev-pilot/actions/verify")
@@ -174,6 +239,63 @@ describe("connected MongoDB API", { concurrency: false }, () => {
     assert.equal(result.body.data.status, "Approved");
     assert.equal(result.body.data.approvedBy, "usr-hannah");
     assert.equal(result.body.data.version, 2);
+
+    const exported = await request(app)
+      .get("/api/reports/rep-membership/export")
+      .set(as("usr-hannah"))
+      .buffer(true)
+      .expect("content-type", /application\/pdf/)
+      .expect(200);
+    assert.ok(exported.body.length > 1_000);
+
+    const submitted = await request(app)
+      .post("/api/reports/rep-membership/actions/submit")
+      .set(as("usr-hannah"))
+      .send({})
+      .expect(200);
+    assert.equal(submitted.body.data.status, "Submitted");
+    assert.equal(submitted.body.data.submittedBy, "usr-hannah");
+  });
+
+  test("generates a traceable report draft and records blocker resolutions", async () => {
+    const generated = await request(app)
+      .post("/api/reports/rep-funder/actions/generate")
+      .set(as("usr-hannah"))
+      .send({})
+      .expect(200);
+    assert.ok(
+      generated.body.data.sections.every(
+        (section) => section.narrative.length >= 40,
+      ),
+    );
+    assert.equal(generated.body.data.generatedBy, "usr-hannah");
+
+    for (const section of generated.body.data.sections.filter(
+      (item) => item.blocker,
+    )) {
+      await request(app)
+        .post("/api/reports/rep-funder/actions/resolve-blocker")
+        .set(as("usr-hannah"))
+        .send({
+          sectionId: section.id,
+          note: `Reviewed and resolved for integration testing: ${section.blocker}`,
+        })
+        .expect(200);
+    }
+
+    const ready = await request(app)
+      .get("/api/reports/rep-funder")
+      .set(as("usr-hannah"))
+      .expect(200);
+    assert.equal(
+      ready.body.data.sections.filter((section) => section.blocker).length,
+      0,
+    );
+    assert.ok(
+      ready.body.data.sections.every(
+        (section) => section.resolvedBy || !section.resolutionNote,
+      ),
+    );
   });
 
   test("supports campaign approval and automation recovery", async () => {

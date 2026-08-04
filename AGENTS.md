@@ -13,5 +13,6 @@ Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts
 - Treat `/Users/edwinswanith/Documents/NGO CRM/screen-concepts-prd-v3-light/` as the approved visual source.
 - Never introduce a dark application background or dark sidebar. Use white/cool-grey surfaces, navy text and icons, and pale-teal active navigation.
 - Preserve the 12-module navigation model and the project-to-membership connected record language.
+- Treat Gantt planning and evidence-backed report generation as the two primary product workflows. Project schedules must retain named owners, dependencies, milestones, baselines and an explicit handoff into reporting.
 - AI-assisted records must show sources or gaps and require a named human approval before becoming official.
 - Keep secrets in ignored local environment files. Never commit MongoDB credentials or include them in logs, screenshots, fixtures, documentation or client-facing output.

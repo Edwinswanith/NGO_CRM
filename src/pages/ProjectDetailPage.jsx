@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   CalendarCheck,
   CheckCircle,
   ClipboardText,
   Flag,
+  GitBranch,
   Plus,
   ShieldWarning,
 } from "@phosphor-icons/react";
@@ -26,15 +27,21 @@ import {
 } from "../components/ui.jsx";
 import { formatDate } from "../lib/format.js";
 import { canWrite } from "../lib/permissions.js";
+import { GanttPlan } from "../components/GanttPlan.jsx";
 
 export function ProjectDetailPage({ currentUser, showToast }) {
   const { id } = useParams();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const [state, setState] = useState(null);
   const [error, setError] = useState(null);
-  const [tab, setTab] = useState("overview");
+  const [tab, setTab] = useState(
+    searchParams.get("view") === "plan" ? "plan" : "overview",
+  );
   const [updateOpen, setUpdateOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [planBusy, setPlanBusy] = useState("");
+  const [planAddRequest, setPlanAddRequest] = useState(0);
   const load = async () => {
     try {
       const [project, tasks, orgs, users] = await Promise.all([
@@ -89,6 +96,36 @@ export function ProjectDetailPage({ currentUser, showToast }) {
       setSaving(false);
     }
   };
+  const savePlanItem = async (payload) => {
+    setPlanBusy("item");
+    try {
+      const result = await resources.action(
+        "projects",
+        id,
+        "save-plan-item",
+        payload,
+      );
+      showToast(result.message);
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+      throw reason;
+    } finally {
+      setPlanBusy("");
+    }
+  };
+  const baselinePlan = async () => {
+    setPlanBusy("baseline");
+    try {
+      const result = await resources.action("projects", id, "baseline-plan");
+      showToast(result.message);
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setPlanBusy("");
+    }
+  };
   if (error) return <InlineError message={error} onRetry={load} />;
   if (!state) return <LoadingState rows={9} />;
   const { project, tasks } = state;
@@ -99,32 +136,62 @@ export function ProjectDetailPage({ currentUser, showToast }) {
   return (
     <>
       <PageHeader
-        eyebrow="Projects / Delivery workspace"
-        title={project.name}
-        description={`${organisation?.name || project.type} · ${formatDate(project.startDate)} – ${formatDate(project.dueDate)}`}
+        eyebrow={
+          tab === "plan"
+            ? `Projects / ${project.name}`
+            : "Projects / Delivery workspace"
+        }
+        title={tab === "plan" ? "Project plan and dependencies" : project.name}
+        description={
+          tab === "plan"
+            ? "Workstreams, milestones and schedule impact on one timeline."
+            : `${organisation?.name || project.type} · ${formatDate(project.startDate)} – ${formatDate(project.dueDate)}`
+        }
         action={
-          <div className="action-row">
-            <Button
-              variant="secondary"
-              icon={ClipboardText}
-              onClick={() => setUpdateOpen(true)}
-              disabled={!canWrite(currentUser, "projects")}
-              title={
-                !canWrite(currentUser, "projects")
-                  ? "Your role can view project updates but cannot edit projects."
-                  : undefined
-              }
-            >
-              Weekly update
-            </Button>
-            <Button
-              icon={Plus}
-              onClick={() => navigate(`/my-work?create=1&projectId=${id}`)}
-              disabled={!canWrite(currentUser, "tasks")}
-            >
-              Add work
-            </Button>
-          </div>
+          tab === "plan" ? (
+            <div className="action-row">
+              <Button
+                variant="secondary"
+                icon={GitBranch}
+                onClick={baselinePlan}
+                disabled={
+                  !canWrite(currentUser, "projects") || planBusy === "baseline"
+                }
+              >
+                {planBusy === "baseline" ? "Saving baseline…" : "Baseline plan"}
+              </Button>
+              <Button
+                icon={Plus}
+                onClick={() => setPlanAddRequest(Date.now())}
+                disabled={!canWrite(currentUser, "projects")}
+              >
+                Add item
+              </Button>
+            </div>
+          ) : (
+            <div className="action-row">
+              <Button
+                variant="secondary"
+                icon={ClipboardText}
+                onClick={() => setUpdateOpen(true)}
+                disabled={!canWrite(currentUser, "projects")}
+                title={
+                  !canWrite(currentUser, "projects")
+                    ? "Your role can view project updates but cannot edit projects."
+                    : undefined
+                }
+              >
+                Weekly update
+              </Button>
+              <Button
+                icon={Plus}
+                onClick={() => navigate(`/my-work?create=1&projectId=${id}`)}
+                disabled={!canWrite(currentUser, "tasks")}
+              >
+                Add work
+              </Button>
+            </div>
+          )
         }
       >
         <StatusBadge>{project.health}</StatusBadge>
@@ -144,32 +211,43 @@ export function ProjectDetailPage({ currentUser, showToast }) {
           { value: "updates", label: "Updates" },
         ]}
       />
-      <div className="record-summary">
-        <div>
-          <small>Project manager</small>
-          <strong>{manager?.name}</strong>
+      {tab !== "plan" && (
+        <div className="record-summary">
+          <div>
+            <small>Project manager</small>
+            <strong>{manager?.name}</strong>
+          </div>
+          <div>
+            <small>Sponsor</small>
+            <strong>Hannah Lewis</strong>
+          </div>
+          <div>
+            <small>Progress</small>
+            <strong>{project.progress}%</strong>
+          </div>
+          <div>
+            <small>Next milestone</small>
+            <strong>
+              {project.nextMilestone} ·{" "}
+              {formatDate(project.nextMilestoneDate, { year: false })}
+            </strong>
+          </div>
         </div>
-        <div>
-          <small>Sponsor</small>
-          <strong>Hannah Lewis</strong>
-        </div>
-        <div>
-          <small>Progress</small>
-          <strong>{project.progress}%</strong>
-        </div>
-        <div>
-          <small>Next milestone</small>
-          <strong>
-            {project.nextMilestone} ·{" "}
-            {formatDate(project.nextMilestoneDate, { year: false })}
-          </strong>
-        </div>
-      </div>
+      )}
       {tab === "overview" && (
         <div className="detail-grid" role="tabpanel">
           <SectionCard
             title="Delivery overview"
             subtitle="Progress, workstreams and control points"
+            action={
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => setTab("plan")}
+              >
+                Open project plan →
+              </button>
+            }
           >
             <WorkflowSteps
               steps={[
@@ -295,63 +373,20 @@ export function ProjectDetailPage({ currentUser, showToast }) {
         </div>
       )}
       {tab === "plan" && (
-        <div className="dashboard-grid" role="tabpanel">
-          <SectionCard
-            title="Delivery plan"
-            subtitle="Workstreams, delivery stage and progress"
-          >
-            <WorkflowSteps
-              steps={[
-                "Discovery",
-                "Baseline",
-                "Support delivery",
-                "Pilot readiness",
-                "Close",
-              ]}
-              current={3}
-            />
-            <div className="workstream-list">
-              {(project.workstreams || []).map((stream) => (
-                <div key={stream.name}>
-                  <span>
-                    <CheckCircle size={18} />
-                    <strong>{stream.name}</strong>
-                  </span>
-                  <ProgressBar value={stream.progress} />
-                </div>
-              ))}
-            </div>
-          </SectionCard>
-          <SectionCard
-            title="Plan controls"
-            subtitle="Dates and accountable owners"
-          >
-            <dl className="detail-list">
-              <div>
-                <dt>Start date</dt>
-                <dd>{formatDate(project.startDate)}</dd>
-              </div>
-              <div>
-                <dt>Due date</dt>
-                <dd>{formatDate(project.dueDate)}</dd>
-              </div>
-              <div>
-                <dt>Manager</dt>
-                <dd>{manager?.name}</dd>
-              </div>
-              <div>
-                <dt>Priority</dt>
-                <dd>
-                  <StatusBadge>{project.priority}</StatusBadge>
-                </dd>
-              </div>
-              <div>
-                <dt>Progress</dt>
-                <dd>{project.progress}%</dd>
-              </div>
-            </dl>
-          </SectionCard>
-        </div>
+        <GanttPlan
+          project={project}
+          users={state.users}
+          canEdit={canWrite(currentUser, "projects")}
+          canReport={canWrite(currentUser, "reports")}
+          busy={Boolean(planBusy)}
+          addRequest={planAddRequest}
+          onSave={savePlanItem}
+          onCreateReport={() =>
+            navigate(
+              `/reports?create=1&type=Project&scopeId=${id}&name=${encodeURIComponent(`${project.name} delivery report`)}`,
+            )
+          }
+        />
       )}
       {tab === "tasks" && (
         <SectionCard

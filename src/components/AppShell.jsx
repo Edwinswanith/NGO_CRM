@@ -160,7 +160,11 @@ export function AppShell({ children, currentUser, personas, onPersonaChange }) {
       </aside>
       <div className="app-main">
         <header className="topbar">
-          <button className="topbar-search" onClick={() => setSearchOpen(true)}>
+          <button
+            className="topbar-search"
+            aria-label="Search everything"
+            onClick={() => setSearchOpen(true)}
+          >
             <MagnifyingGlass size={18} />
             <span>Search everything</span>
             <kbd>⌘ K</kbd>

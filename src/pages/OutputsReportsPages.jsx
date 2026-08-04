@@ -1,22 +1,33 @@
-import { useEffect, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
+  ArrowLeft,
+  ArrowRight,
   CheckCircle,
+  Database,
+  Eye,
   FileArrowDown,
   FileText,
+  FloppyDisk,
   Gauge,
+  LinkSimple,
+  MagnifyingGlass,
+  MagicWand,
+  PaperPlaneTilt,
+  PencilSimple,
   Plus,
   SealCheck,
   ShieldWarning,
   Sparkle,
   UsersThree,
 } from "@phosphor-icons/react";
-import { resources } from "../lib/api.js";
+import { downloadReportPdf, resources } from "../lib/api.js";
 import { useResource } from "../lib/hooks.js";
 import { DataTable } from "../components/DataTable.jsx";
 import { RecordForm } from "../components/RecordForm.jsx";
 import {
   Button,
+  Drawer,
   InlineError,
   LoadingState,
   MetricCard,
@@ -29,6 +40,13 @@ import {
 } from "../components/ui.jsx";
 import { formatDate } from "../lib/format.js";
 import { canWrite } from "../lib/permissions.js";
+import {
+  createReportSections,
+  reportQualityChecks,
+  reportStage,
+  reportTemplates,
+  sectionId,
+} from "../lib/reporting.js";
 
 export function OutputsPage({ currentUser, showToast }) {
   const [tab, setTab] = useState("outputs");
@@ -344,28 +362,478 @@ export function OutputsPage({ currentUser, showToast }) {
   );
 }
 
+const reportFlowSteps = [
+  "Define scope",
+  "Collect sources",
+  "Generate draft",
+  "Review and approve",
+  "Export and submit",
+];
+
+const sourceTypeLabels = {
+  outputs: "Output",
+  evidence: "Evidence",
+  projects: "Project",
+  programmes: "Programme",
+  programmeCases: "Programme case",
+  memberships: "Membership",
+  events: "Event",
+};
+
+function buildSourceCatalogue(resourcesByType, organisations = []) {
+  const byOrganisation = Object.fromEntries(
+    organisations.map((item) => [item._id, item]),
+  );
+  return Object.entries(resourcesByType).flatMap(([resource, records]) =>
+    records.map((record) => ({
+      ...record,
+      name:
+        record.name ||
+        record.title ||
+        byOrganisation[record.organisationId]?.name ||
+        record.code ||
+        record._id,
+      type: sourceTypeLabels[resource] || "Connected record",
+      resource,
+    })),
+  );
+}
+
+function suggestedReportSources(type, scopeId, catalogue) {
+  const exact = catalogue.filter(
+    (item) =>
+      item._id === scopeId ||
+      item.projectId === scopeId ||
+      item.programmeId === scopeId ||
+      item.membershipId === scopeId,
+  );
+  const verified = catalogue.filter(
+    (item) =>
+      ["Verified", "Approved", "Active", "Completed"].includes(item.status) &&
+      ["Output", "Evidence", "Event", "Membership"].includes(item.type),
+  );
+  const preferred =
+    type === "Board"
+      ? [...verified, ...catalogue]
+      : exact.length
+        ? exact
+        : verified;
+  return [...new Map(preferred.map((item) => [item._id, item])).values()].slice(
+    0,
+    8,
+  );
+}
+
+function ReportSetupWizard({
+  open,
+  onClose,
+  onCreate,
+  busy,
+  currentUser,
+  programmes,
+  projects,
+  memberships,
+  organisations,
+  catalogue,
+  initialValues = {},
+}) {
+  const [step, setStep] = useState(0);
+  const [error, setError] = useState("");
+  const [values, setValues] = useState({});
+  const [sourceIds, setSourceIds] = useState([]);
+  const template = reportTemplates[values.type];
+  const membershipOptions = memberships.map((item) => ({
+    value: item._id,
+    label:
+      organisations.find((org) => org._id === item.organisationId)?.name ||
+      item._id,
+  }));
+  const scopeOptions =
+    template?.scopeType === "project"
+      ? projects.map((item) => ({ value: item._id, label: item.name }))
+      : template?.scopeType === "membership"
+        ? membershipOptions
+        : template?.scopeType === "portfolio"
+          ? [{ value: "portfolio-all", label: "Entire CRM portfolio" }]
+          : programmes.map((item) => ({ value: item._id, label: item.name }));
+  const suggestions = useMemo(
+    () => suggestedReportSources(values.type, values.scopeId, catalogue),
+    [values.type, values.scopeId, catalogue],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    setStep(0);
+    setError("");
+    setValues({
+      type: initialValues.type || "",
+      name: initialValues.name || "",
+      reportingPeriod: initialValues.reportingPeriod || "Q3 2026",
+      submissionDate: initialValues.submissionDate || "2026-08-31",
+      audience: initialValues.audience || "",
+      scopeId: initialValues.scopeId || "",
+    });
+    setSourceIds([]);
+  }, [open]);
+
+  const updateValue = (key, value) =>
+    setValues((current) => ({ ...current, [key]: value }));
+
+  const continueWizard = () => {
+    setError("");
+    if (step === 0 && !values.type) {
+      setError("Choose the purpose of this report.");
+      return;
+    }
+    if (step === 0) {
+      const selected = reportTemplates[values.type];
+      setValues((current) => ({
+        ...current,
+        name: current.name || selected.label,
+        audience: current.audience || selected.audience,
+        scopeId:
+          selected.scopeType === "portfolio"
+            ? "portfolio-all"
+            : current.scopeId,
+      }));
+      setStep(1);
+      return;
+    }
+    if (
+      step === 1 &&
+      (!values.name ||
+        !values.reportingPeriod ||
+        !values.submissionDate ||
+        !values.audience ||
+        !values.scopeId)
+    ) {
+      setError("Complete the report brief and select its CRM scope.");
+      return;
+    }
+    if (step === 1) {
+      setSourceIds(suggestions.map((item) => item._id));
+      setStep(2);
+    }
+  };
+
+  const submit = async () => {
+    if (!sourceIds.length) {
+      setError("Select at least one source record for the first draft.");
+      return;
+    }
+    const scopeKey =
+      template.scopeType === "project"
+        ? "projectId"
+        : template.scopeType === "programme"
+          ? "programmeId"
+          : template.scopeType === "membership"
+            ? "membershipId"
+            : null;
+    await onCreate({
+      ...values,
+      scopeType: template.scopeType,
+      templateId: values.type.toLowerCase(),
+      ownerId: currentUser._id,
+      status: "Preparing",
+      readiness: 45,
+      sections: createReportSections(
+        values.type,
+        currentUser._id,
+        sourceIds.length,
+      ),
+      sources: sourceIds,
+      version: 1,
+      generationStage: "sources",
+      ...(scopeKey ? { [scopeKey]: values.scopeId } : {}),
+    });
+  };
+
+  return (
+    <Drawer
+      open={open}
+      title="Generate a report"
+      description="Start with purpose and scope; the CRM will prepare the evidence and draft structure."
+      onClose={onClose}
+      footer={
+        <>
+          {step > 0 && (
+            <Button
+              variant="secondary"
+              icon={ArrowLeft}
+              onClick={() => {
+                setError("");
+                setStep((current) => current - 1);
+              }}
+            >
+              Back
+            </Button>
+          )}
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          {step < 2 ? (
+            <Button icon={ArrowRight} onClick={continueWizard}>
+              Continue
+            </Button>
+          ) : (
+            <Button icon={MagicWand} onClick={submit} disabled={busy}>
+              {busy ? "Creating…" : "Create report workspace"}
+            </Button>
+          )}
+        </>
+      }
+    >
+      <WorkflowSteps
+        steps={["Purpose", "Scope", "Source data"]}
+        current={step}
+      />
+      {error && (
+        <p className="form-alert" role="alert">
+          {error}
+        </p>
+      )}
+      {step === 0 && (
+        <div className="report-template-list">
+          {Object.entries(reportTemplates).map(([value, option]) => (
+            <button
+              key={value}
+              type="button"
+              className={`report-template-card${values.type === value ? " report-template-card--selected" : ""}`}
+              onClick={() => updateValue("type", value)}
+            >
+              <span>
+                <FileText size={20} />
+              </span>
+              <div>
+                <strong>{option.label}</strong>
+                <small>{option.description}</small>
+              </div>
+              <StatusBadge tone="info">{value}</StatusBadge>
+            </button>
+          ))}
+        </div>
+      )}
+      {step === 1 && (
+        <div className="record-form report-brief-form">
+          <label className="field field--full">
+            <span>
+              Report name <i aria-hidden="true">*</i>
+            </span>
+            <input
+              value={values.name || ""}
+              onChange={(event) => updateValue("name", event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>
+              Reporting period <i aria-hidden="true">*</i>
+            </span>
+            <input
+              value={values.reportingPeriod || ""}
+              onChange={(event) =>
+                updateValue("reportingPeriod", event.target.value)
+              }
+            />
+          </label>
+          <label className="field">
+            <span>
+              Submission date <i aria-hidden="true">*</i>
+            </span>
+            <input
+              type="date"
+              value={values.submissionDate || ""}
+              onChange={(event) =>
+                updateValue("submissionDate", event.target.value)
+              }
+            />
+          </label>
+          <label className="field field--full">
+            <span>
+              Intended audience <i aria-hidden="true">*</i>
+            </span>
+            <input
+              value={values.audience || ""}
+              onChange={(event) => updateValue("audience", event.target.value)}
+            />
+            <small>This appears in the report brief and export.</small>
+          </label>
+          <label className="field field--full">
+            <span>
+              CRM scope <i aria-hidden="true">*</i>
+            </span>
+            <select
+              value={values.scopeId || ""}
+              onChange={(event) => updateValue("scopeId", event.target.value)}
+            >
+              <option value="">Select {template?.scopeType || "scope"}</option>
+              {scopeOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <small>
+              Only connected records are suggested as report sources.
+            </small>
+          </label>
+        </div>
+      )}
+      {step === 2 && (
+        <div className="wizard-source-review">
+          <header>
+            <div>
+              <strong>Suggested CRM records</strong>
+              <small>
+                Select the records that may be used in the first draft.
+              </small>
+            </div>
+            <StatusBadge tone="info">{sourceIds.length} selected</StatusBadge>
+          </header>
+          <div className="source-selector-list source-selector-list--compact">
+            {suggestions.map((source) => (
+              <label key={source._id} className="source-selector-row">
+                <input
+                  type="checkbox"
+                  checked={sourceIds.includes(source._id)}
+                  onChange={() =>
+                    setSourceIds((current) =>
+                      current.includes(source._id)
+                        ? current.filter((id) => id !== source._id)
+                        : [...current, source._id],
+                    )
+                  }
+                />
+                <span className="source-type-icon">
+                  <Database size={17} />
+                </span>
+                <div>
+                  <strong>{source.name}</strong>
+                  <small>
+                    {source.type} · {source._id}
+                  </small>
+                </div>
+                <StatusBadge>{source.status || "Linked"}</StatusBadge>
+              </label>
+            ))}
+          </div>
+          <p className="assistance-note">
+            <Sparkle size={17} /> Assisted drafting uses only the selected
+            records. Every generated statement remains provisional until a named
+            person approves it.
+          </p>
+        </div>
+      )}
+    </Drawer>
+  );
+}
+
+function ReportDocumentPreview({ report, users, sources }) {
+  const userName = (id) => users.find((user) => user._id === id)?.name || id;
+  return (
+    <article className="report-document" aria-label="Report document preview">
+      <header>
+        <span>Connected Growth Lab</span>
+        <StatusBadge>{report.status}</StatusBadge>
+        <h2>{report.name}</h2>
+        <p>
+          {report.type} report · {report.reportingPeriod} · Version{" "}
+          {report.version}
+        </p>
+        <dl>
+          <div>
+            <dt>Audience</dt>
+            <dd>{report.audience || "Named stakeholders"}</dd>
+          </div>
+          <div>
+            <dt>Owner</dt>
+            <dd>{userName(report.ownerId)}</dd>
+          </div>
+          <div>
+            <dt>Submission</dt>
+            <dd>{formatDate(report.submissionDate)}</dd>
+          </div>
+        </dl>
+      </header>
+      <div className="report-document__body">
+        {(report.sections || []).map((section) => (
+          <section key={section.id || section.name}>
+            <h3>{section.name}</h3>
+            <p>
+              {section.narrative || "This section has not yet been drafted."}
+            </p>
+            <small>
+              Section owner: {userName(section.ownerId)} · {section.status}
+            </small>
+          </section>
+        ))}
+        <section className="report-source-register">
+          <h3>Source register</h3>
+          {sources.length ? (
+            <ul>
+              {sources.map((source) => (
+                <li key={source._id}>
+                  <strong>{source.name}</strong>
+                  <span>
+                    {source.type} · {source.status || "Linked"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No source records are linked.</p>
+          )}
+        </section>
+      </div>
+    </article>
+  );
+}
+
 export function ReportsPage({ currentUser, showToast }) {
   const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
+  const [searchParams] = useSearchParams();
+  const [open, setOpen] = useState(searchParams.has("create"));
   const [saving, setSaving] = useState(false);
-  const { data, loading, error, reload } = useResource("reports");
-  const { data: users } = useResource("users");
-  const byUser = Object.fromEntries(users.map((item) => [item._id, item]));
+  const reports = useResource("reports");
+  const users = useResource("users");
+  const programmes = useResource("programmes");
+  const projects = useResource("projects");
+  const memberships = useResource("memberships");
+  const organisations = useResource("organisations");
+  const outputs = useResource("outputs");
+  const evidence = useResource("evidence");
+  const events = useResource("events");
+  const byUser = Object.fromEntries(users.data.map((item) => [item._id, item]));
+  const catalogue = useMemo(
+    () =>
+      buildSourceCatalogue(
+        {
+          outputs: outputs.data,
+          evidence: evidence.data,
+          projects: projects.data,
+          programmes: programmes.data,
+          memberships: memberships.data,
+          events: events.data,
+        },
+        organisations.data,
+      ),
+    [
+      outputs.data,
+      evidence.data,
+      projects.data,
+      programmes.data,
+      memberships.data,
+      events.data,
+      organisations.data,
+    ],
+  );
+
   const create = async (payload) => {
     setSaving(true);
     try {
-      const result = await resources.create("reports", {
-        ...payload,
-        ownerId: currentUser._id,
-        status: "Draft",
-        readiness: 0,
-        sections: [],
-        sources: [],
-        version: 1,
-      });
+      const result = await resources.create("reports", payload);
       setOpen(false);
-      showToast("Report workspace created");
-      await reload();
+      showToast("Report workspace created with suggested CRM sources");
+      await reports.reload();
       navigate(`/reports/${result.data._id}`);
     } catch (reason) {
       showToast(reason.message, "danger");
@@ -373,66 +841,73 @@ export function ReportsPage({ currentUser, showToast }) {
       setSaving(false);
     }
   };
+
   return (
     <>
       <PageHeader
         eyebrow="Reports"
-        title="Reports and impact portfolio"
-        description="Readiness, source records, reviewers, approvals and outputs across every report."
+        title="Reporting and impact"
+        description="Generate evidence-backed reports, coordinate review and export an approved version."
         action={
           <Button
-            icon={Plus}
+            icon={MagicWand}
             onClick={() => setOpen(true)}
             disabled={!canWrite(currentUser, "reports")}
           >
-            Create report
+            Generate report
           </Button>
         }
       />
       <div className="metric-grid">
         <MetricCard
           icon={FileText}
-          value={data.length}
-          label="Active reports"
-          note="Funder, project and membership"
+          value={reports.data.length}
+          label="Report workspaces"
+          note="Funder, project, board and impact"
         />
         <MetricCard
           icon={SealCheck}
           value={Math.round(
-            data.reduce((sum, item) => sum + item.readiness, 0) /
-              (data.length || 1),
+            reports.data.reduce((sum, item) => sum + item.readiness, 0) /
+              (reports.data.length || 1),
           )}
           label="Portfolio readiness"
-          note="Evidence and approvals included"
+          note="Calculated from sources and review"
           tone="blue"
         />
         <MetricCard
           icon={UsersThree}
-          value={data.filter((item) => item.status !== "Approved").length}
-          label="Reports in workflow"
-          note="Named contributors and reviewers"
+          value={
+            reports.data.filter(
+              (item) => !["Approved", "Submitted"].includes(item.status),
+            ).length
+          }
+          label="Reports in progress"
+          note="Drafting and named review"
           tone="coral"
         />
         <MetricCard
           icon={ShieldWarning}
           value={
-            data.filter((item) =>
+            reports.data.filter((item) =>
               item.sections?.some((section) => section.blocker),
             ).length
           }
-          label="Reports with blockers"
-          note="Actionable before submission"
+          label="Reports needing action"
+          note="Open the report to resolve gaps"
           tone="purple"
         />
       </div>
-      {error && <InlineError message={error} onRetry={reload} />}
+      {reports.error && (
+        <InlineError message={reports.error} onRetry={reports.reload} />
+      )}
       <SectionCard
-        title="Active reporting portfolio"
-        subtitle="Programme, project, leadership and membership reporting"
+        title="Reporting portfolio"
+        subtitle="Every row continues into source review, drafting, approval and export"
       >
         <DataTable
-          loading={loading}
-          rows={data}
+          loading={reports.loading}
+          rows={reports.data}
           columns={[
             {
               key: "name",
@@ -458,7 +933,7 @@ export function ReportsPage({ currentUser, showToast }) {
             },
             {
               key: "status",
-              label: "Workflow",
+              label: "Current stage",
               render: (value) => <StatusBadge>{value}</StatusBadge>,
             },
             {
@@ -470,31 +945,27 @@ export function ReportsPage({ currentUser, showToast }) {
           onRowClick={(row) => navigate(`/reports/${row._id}`)}
         />
       </SectionCard>
-      <RecordForm
+      <ReportSetupWizard
         open={open}
-        title="Create report"
-        description="Create a controlled reporting workspace with a named owner and submission date."
-        fields={[
-          { key: "name", label: "Report name", required: true },
-          {
-            key: "type",
-            label: "Report type",
-            type: "select",
-            options: ["Funder", "Project", "Membership", "Board", "Impact"],
-            required: true,
-          },
-          { key: "reportingPeriod", label: "Reporting period", required: true },
-          {
-            key: "submissionDate",
-            label: "Submission date",
-            type: "date",
-            required: true,
-          },
-        ]}
         onClose={() => setOpen(false)}
-        onSubmit={create}
+        onCreate={create}
         busy={saving}
-        submitLabel="Create report"
+        currentUser={currentUser}
+        programmes={programmes.data}
+        projects={projects.data}
+        memberships={memberships.data}
+        organisations={organisations.data}
+        catalogue={catalogue}
+        initialValues={{
+          type: searchParams.get("type") || "",
+          scopeId: searchParams.get("scopeId") || "",
+          name: searchParams.get("name") || "",
+          reportingPeriod: searchParams.get("reportingPeriod") || "Q3 2026",
+          audience:
+            searchParams.get("type") === "Project"
+              ? "Project stakeholders"
+              : "",
+        }}
       />
     </>
   );
@@ -504,334 +975,724 @@ export function ReportDetailPage({ currentUser, showToast }) {
   const { id } = useParams();
   const [report, setReport] = useState(null);
   const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [tab, setTab] = useState("readiness");
+  const [busy, setBusy] = useState("");
+  const [tab, setTab] = useState(null);
+  const [draftSections, setDraftSections] = useState([]);
+  const [selectedSources, setSelectedSources] = useState([]);
+  const [sourceQuery, setSourceQuery] = useState("");
+  const [resolutionSection, setResolutionSection] = useState(null);
+  const [resolutionNote, setResolutionNote] = useState("");
   const users = useResource("users");
+  const organisations = useResource("organisations");
   const outputs = useResource("outputs");
   const evidence = useResource("evidence");
-  const load = async () => {
+  const projects = useResource("projects");
+  const programmes = useResource("programmes");
+  const programmeCases = useResource("programmeCases");
+  const memberships = useResource("memberships");
+  const events = useResource("events");
+  const catalogue = useMemo(
+    () =>
+      buildSourceCatalogue(
+        {
+          outputs: outputs.data,
+          evidence: evidence.data,
+          projects: projects.data,
+          programmes: programmes.data,
+          programmeCases: programmeCases.data,
+          memberships: memberships.data,
+          events: events.data,
+        },
+        organisations.data,
+      ),
+    [
+      outputs.data,
+      evidence.data,
+      projects.data,
+      programmes.data,
+      programmeCases.data,
+      memberships.data,
+      events.data,
+      organisations.data,
+    ],
+  );
+
+  const load = async (nextTab) => {
     try {
-      setReport((await resources.get("reports", id)).data);
+      const nextReport = (await resources.get("reports", id)).data;
+      setReport(nextReport);
+      setDraftSections(
+        (nextReport.sections || []).map((section, index) => ({
+          ...section,
+          id: section.id || sectionId(section.name, index),
+        })),
+      );
+      setSelectedSources(nextReport.sources || []);
+      if (nextTab) setTab(nextTab);
+      else if (tab == null) {
+        const stage = nextReport.generationStage;
+        setTab(
+          stage === "sources"
+            ? "sources"
+            : stage === "draft"
+              ? "draft"
+              : stage === "review"
+                ? "review"
+                : stage === "export"
+                  ? "export"
+                  : "setup",
+        );
+      }
+      setError(null);
     } catch (reason) {
       setError(reason.message);
     }
   };
+
   useEffect(() => {
     load();
   }, [id]);
-  const approve = async () => {
-    setBusy(true);
+
+  const runAction = async (action, body = {}, nextTab) => {
+    setBusy(action);
     try {
-      const result = await resources.action("reports", id, "approve");
+      const result = await resources.action("reports", id, action, body);
       showToast(result.message);
-      await load();
+      await load(nextTab);
+      return true;
+    } catch (reason) {
+      showToast(reason.message, "danger");
+      return false;
+    } finally {
+      setBusy("");
+    }
+  };
+
+  if (error) return <InlineError message={error} onRetry={() => load()} />;
+  if (!report) return <LoadingState rows={9} />;
+
+  const linkedSources = (report.sources || []).map(
+    (sourceId) =>
+      catalogue.find((item) => item._id === sourceId) || {
+        _id: sourceId,
+        name: sourceId.replaceAll("-", " "),
+        type: "Connected record",
+        status: "Linked",
+      },
+  );
+  const filteredSources = catalogue.filter((source) =>
+    `${source.name} ${source.type} ${source.status || ""}`
+      .toLowerCase()
+      .includes(sourceQuery.toLowerCase()),
+  );
+  const blockers = draftSections.filter((section) => section.blocker);
+  const qualityChecks = reportQualityChecks(
+    { ...report, sections: draftSections },
+    linkedSources,
+  );
+  const blockedChecks = qualityChecks.filter(
+    (check) => check.status === "Blocked",
+  );
+  const blockingIssueCount =
+    blockers.length +
+    blockedChecks.filter((check) => check.id !== "blockers").length;
+  const canEdit =
+    canWrite(currentUser, "reports") &&
+    !["Approved", "Submitted"].includes(report.status);
+  const currentStage = reportStage({ ...report, sections: draftSections });
+  const nextAction =
+    currentStage >= 4
+      ? {
+          icon: FileArrowDown,
+          title: "Download the controlled report",
+          description:
+            "The approved version, approval record and source register are ready for export.",
+          label: "Open export",
+          tab: "export",
+        }
+      : currentStage >= 3
+        ? {
+            icon: blockers.length ? ShieldWarning : Eye,
+            title: blockers.length
+              ? `Resolve ${blockers.length} readiness blocker${blockers.length === 1 ? "" : "s"}`
+              : "Complete the named review",
+            description: blockers.length
+              ? "Open the approval gate and record a named resolution for each outstanding item."
+              : "Preview the complete document and record the accountable approval decision.",
+            label: "Open review",
+            tab: "review",
+          }
+        : currentStage >= 2
+          ? {
+              icon: MagicWand,
+              title: "Generate the first report draft",
+              description:
+                "Turn the selected CRM records into editable, source-aware narrative sections.",
+              label: "Open draft",
+              tab: "draft",
+            }
+          : {
+              icon: Database,
+              title: "Confirm the source data",
+              description:
+                "Review the records suggested from the CRM scope before generating narrative.",
+              label: "Review source data",
+              tab: "sources",
+            };
+  const filename = `${report.name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "")}-v${report.version}.pdf`;
+  const scopeRecord = catalogue.find(
+    (item) =>
+      item._id ===
+      (report.scopeId ||
+        report.programmeId ||
+        report.projectId ||
+        report.membershipId),
+  );
+
+  const download = async () => {
+    setBusy("download");
+    try {
+      await downloadReportPdf(id, filename);
+      showToast(
+        `${report.status === "Approved" || report.status === "Submitted" ? "Approved" : "Draft"} PDF downloaded`,
+      );
     } catch (reason) {
       showToast(reason.message, "danger");
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   };
-  if (error) return <InlineError message={error} onRetry={load} />;
-  if (!report) return <LoadingState rows={9} />;
-  const blockers = report.sections?.filter((section) => section.blocker) || [];
-  const linkedSources = (report.sources || []).map((sourceId) => {
-    const output = outputs.data.find((item) => item._id === sourceId);
-    const evidenceRecord = evidence.data.find((item) => item._id === sourceId);
-    const record = output || evidenceRecord;
-    return {
-      _id: sourceId,
-      name: record?.name || sourceId.replaceAll("-", " "),
-      type: output
-        ? "Output"
-        : evidenceRecord
-          ? "Evidence"
-          : sourceId.startsWith("proj-")
-            ? "Project"
-            : sourceId.startsWith("case-")
-              ? "Programme case"
-              : "Connected record",
-      status: record?.status || "Linked",
-    };
-  });
+
+  const saveDraft = () =>
+    runAction("save-draft", { sections: draftSections }, "review");
+  const resolveBlocker = async () => {
+    const resolved = await runAction(
+      "resolve-blocker",
+      { sectionId: resolutionSection.id, note: resolutionNote },
+      "review",
+    );
+    if (resolved) {
+      setResolutionSection(null);
+      setResolutionNote("");
+    }
+  };
+
   return (
     <>
       <PageHeader
         eyebrow={`Reports / ${report.type}`}
-        title={`${report.name} readiness`}
-        description={`${report.reportingPeriod} · submission ${formatDate(report.submissionDate)} · version ${report.version}`}
+        title={report.name}
+        description={`${report.reportingPeriod} · for ${report.audience || "named stakeholders"} · submission ${formatDate(report.submissionDate)} · version ${report.version}`}
         action={
-          <Button
-            icon={report.status === "Approved" ? FileArrowDown : SealCheck}
-            onClick={approve}
-            disabled={
-              busy ||
-              report.status === "Approved" ||
-              blockers.length > 0 ||
-              !canWrite(currentUser, "reports")
-            }
-            title={
-              blockers.length > 0
-                ? "Resolve all readiness blockers before approval."
-                : undefined
-            }
-          >
-            {report.status === "Approved" ? "Approved" : "Approve report"}
-          </Button>
+          ["Approved", "Submitted"].includes(report.status) ? (
+            <Button
+              icon={FileArrowDown}
+              onClick={download}
+              disabled={busy === "download"}
+            >
+              {busy === "download" ? "Preparing PDF…" : "Download PDF"}
+            </Button>
+          ) : report.generatedAt ||
+            draftSections.some((item) => item.narrative) ? (
+            <Button icon={Eye} onClick={() => setTab("review")}>
+              Review report
+            </Button>
+          ) : (
+            <Button
+              icon={MagicWand}
+              onClick={() => runAction("generate", {}, "draft")}
+              disabled={!canEdit || busy === "generate"}
+            >
+              {busy === "generate" ? "Generating…" : "Generate draft"}
+            </Button>
+          )
         }
       >
         <StatusBadge tone="info">{report.readiness}% ready</StatusBadge>
+        <StatusBadge>{report.status}</StatusBadge>
       </PageHeader>
+
+      <SectionCard
+        title="Report generation flow"
+        subtitle="A guided path from CRM data to an approved, downloadable document"
+      >
+        <WorkflowSteps steps={reportFlowSteps} current={currentStage} />
+      </SectionCard>
+
       <TabList
-        label="Report workspace sections"
-        value={tab}
+        label="Report generation sections"
+        value={tab || "setup"}
         onChange={setTab}
         items={[
-          { value: "readiness", label: "Readiness" },
-          { value: "contributors", label: "Contributors" },
-          { value: "sources", label: "Outputs & evidence" },
-          { value: "narrative", label: "Narrative" },
-          { value: "approval", label: "Review & approval" },
+          { value: "setup", label: "1. Setup & quality" },
+          { value: "sources", label: "2. Source data" },
+          { value: "draft", label: "3. Draft report" },
+          { value: "review", label: "4. Review" },
+          { value: "export", label: "5. Export" },
         ]}
       />
+
       <div className="metric-grid">
         <MetricCard
           icon={Gauge}
           value={`${report.readiness}%`}
           label="Overall readiness"
-          note={`${blockers.length} blockers identified`}
+          note="Sources, ownership, blockers and review"
           tone="blue"
         />
         <MetricCard
-          icon={SealCheck}
+          icon={LinkSimple}
           value={report.sources?.length || 0}
-          label="Linked sources"
-          note="Visible throughout drafting"
+          label="Included sources"
+          note="Traceable in the final document"
         />
         <MetricCard
-          icon={Sparkle}
+          icon={PencilSimple}
           value={
-            report.sections?.filter((item) => item.status === "Draft ready")
-              .length || 0
+            draftSections.filter(
+              (item) => String(item.narrative || "").trim().length >= 40,
+            ).length
           }
-          label="AI-assisted sections"
-          note="Human approval required"
+          label="Drafted sections"
+          note={`of ${draftSections.length} report sections`}
           tone="purple"
         />
         <MetricCard
-          icon={UsersThree}
-          value={
-            report.sections?.filter((item) => item.status !== "Approved")
-              .length || 0
+          icon={ShieldWarning}
+          value={blockingIssueCount}
+          label="Open blockers"
+          note={
+            blockingIssueCount
+              ? "Action required before approval"
+              : "Approval gate is clear"
           }
-          label="Contributors pending"
-          note="Named owners"
           tone="coral"
         />
       </div>
-      {tab === "readiness" && (
-        <div className="dashboard-grid" role="tabpanel">
+
+      {tab === "setup" && (
+        <div role="tabpanel">
+          <div className="dashboard-grid">
+            <SectionCard
+              title="Report brief"
+              subtitle="Purpose, scope and accountable owner"
+            >
+              <dl className="detail-list report-brief-list">
+                <div>
+                  <dt>Template</dt>
+                  <dd>{reportTemplates[report.type]?.label || report.type}</dd>
+                </div>
+                <div>
+                  <dt>CRM scope</dt>
+                  <dd>
+                    {scopeRecord?.name ||
+                      (report.scopeId === "portfolio-all"
+                        ? "Entire CRM portfolio"
+                        : "Connected portfolio")}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Audience</dt>
+                  <dd>{report.audience || "Named stakeholders"}</dd>
+                </div>
+                <div>
+                  <dt>Owner</dt>
+                  <dd>
+                    {users.data.find((user) => user._id === report.ownerId)
+                      ?.name || report.ownerId}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Reporting period</dt>
+                  <dd>{report.reportingPeriod}</dd>
+                </div>
+                <div>
+                  <dt>Submission date</dt>
+                  <dd>{formatDate(report.submissionDate)}</dd>
+                </div>
+              </dl>
+            </SectionCard>
+            <SectionCard
+              title="Your next action"
+              subtitle="The workflow always shows what to do next"
+            >
+              <div className="next-action-panel">
+                <nextAction.icon size={28} />
+                <strong>{nextAction.title}</strong>
+                <p>{nextAction.description}</p>
+                <Button
+                  icon={ArrowRight}
+                  onClick={() => setTab(nextAction.tab)}
+                >
+                  {nextAction.label}
+                </Button>
+              </div>
+            </SectionCard>
+          </div>
           <SectionCard
-            title="Section readiness"
-            subtitle="Structured data, verified evidence and contributor status"
+            title="Data quality gate"
+            subtitle="Every check explains its impact and opens the place where it can be fixed"
           >
-            <DataTable
-              rows={report.sections.map((item, index) => ({
-                ...item,
-                _id: `section-${index}`,
-              }))}
-              columns={[
-                { key: "name", label: "Section" },
-                {
-                  key: "ownerId",
-                  label: "Owner",
-                  render: (value) =>
-                    users.data.find((user) => user._id === value)?.name ||
-                    value,
-                },
-                {
-                  key: "readiness",
-                  label: "Sources",
-                  render: (value) => <ProgressBar value={value} />,
-                },
-                {
-                  key: "status",
-                  label: "Workflow",
-                  render: (value) => <StatusBadge>{value}</StatusBadge>,
-                },
-                {
-                  key: "blocker",
-                  label: "Readiness blocker",
-                  render: (value) => value || "None",
-                },
-              ]}
-            />
-          </SectionCard>
-          <SectionCard
-            title="Resolve blockers"
-            subtitle="Critical path to named approval"
-          >
-            <div className="blocker-list">
-              {blockers.length ? (
-                blockers.map((item) => (
-                  <article key={item.name}>
+            <div className="report-quality-list">
+              {qualityChecks.map((check) => (
+                <article key={check.id}>
+                  {check.status === "Ready" ? (
+                    <CheckCircle size={20} />
+                  ) : (
                     <ShieldWarning size={20} />
-                    <div>
-                      <strong>{item.blocker}</strong>
-                      <small>{item.name} · owner assigned</small>
-                    </div>
-                  </article>
-                ))
-              ) : (
-                <article>
-                  <CheckCircle size={20} />
+                  )}
                   <div>
-                    <strong>No blockers remain</strong>
-                    <small>Ready for named approval</small>
+                    <strong>{check.label}</strong>
+                    <small>{check.detail}</small>
                   </div>
+                  <StatusBadge>{check.status}</StatusBadge>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setTab(check.tab)}
+                  >
+                    {check.status === "Ready" ? "View" : "Fix"}
+                  </Button>
                 </article>
-              )}
+              ))}
             </div>
           </SectionCard>
         </div>
       )}
-      {tab === "readiness" && (
-        <SectionCard
-          title="Reporting workflow"
-          subtitle="Sources and approvals remain visible through export"
-        >
-          <WorkflowSteps
-            steps={[
-              "Prepare sources",
-              "Draft with assistance",
-              "Review and approve",
-              "Export and submit",
-            ]}
-            current={report.status === "Approved" ? 3 : 2}
-          />
-        </SectionCard>
-      )}
-      {tab === "contributors" && (
-        <SectionCard
-          title="Contributors"
-          subtitle="Named ownership and workflow for every report section"
-          className="view-panel"
-        >
-          <DataTable
-            rows={report.sections.map((item, index) => ({
-              ...item,
-              _id: `contributor-${index}`,
-            }))}
-            columns={[
-              { key: "name", label: "Section" },
-              {
-                key: "ownerId",
-                label: "Owner",
-                render: (value) =>
-                  users.data.find((user) => user._id === value)?.name || value,
-              },
-              {
-                key: "status",
-                label: "Contribution status",
-                render: (value) => <StatusBadge>{value}</StatusBadge>,
-              },
-              {
-                key: "readiness",
-                label: "Readiness",
-                render: (value) => <ProgressBar value={value} />,
-              },
-              {
-                key: "blocker",
-                label: "Next action",
-                render: (value) => value || "No action required",
-              },
-            ]}
-          />
-        </SectionCard>
-      )}
+
       {tab === "sources" && (
         <SectionCard
-          title="Outputs and evidence"
-          subtitle="Source records remain visible through drafting and approval"
+          title="Source data"
+          subtitle="Select the exact CRM records that may feed the assisted draft"
           className="view-panel"
         >
-          <DataTable
-            loading={outputs.loading || evidence.loading}
-            rows={linkedSources}
-            columns={[
-              { key: "name", label: "Source" },
-              { key: "type", label: "Record type" },
-              {
-                key: "status",
-                label: "Status",
-                render: (value) => <StatusBadge>{value}</StatusBadge>,
-              },
-              { key: "_id", label: "Reference" },
-            ]}
-          />
-        </SectionCard>
-      )}
-      {tab === "narrative" && (
-        <SectionCard
-          title="Narrative workspace"
-          subtitle="Assisted drafting remains provisional until named review"
-          className="view-panel"
-        >
-          <div className="narrative-sections">
-            {report.sections.map((section) => (
-              <article key={section.name}>
-                <header>
-                  <strong>{section.name}</strong>
-                  <StatusBadge>{section.status}</StatusBadge>
-                </header>
-                <p>
-                  {section.readiness >= 90
-                    ? "Draft narrative is ready for reviewer confirmation."
-                    : `Draft remains provisional at ${section.readiness}% readiness. ${section.blocker || "Additional contributor input is required."}`}
-                </p>
-                <small>
-                  Owner:{" "}
-                  {users.data.find((user) => user._id === section.ownerId)
-                    ?.name || section.ownerId}
-                </small>
-              </article>
+          <div className="report-toolbar">
+            <label className="report-search">
+              <MagnifyingGlass size={17} />
+              <input
+                aria-label="Search source records"
+                placeholder="Search outputs, evidence or projects"
+                value={sourceQuery}
+                onChange={(event) => setSourceQuery(event.target.value)}
+              />
+            </label>
+            <span>{selectedSources.length} selected</span>
+            <Button
+              icon={FloppyDisk}
+              onClick={() =>
+                runAction(
+                  "set-sources",
+                  { sources: selectedSources },
+                  "sources",
+                )
+              }
+              disabled={!canEdit || busy === "set-sources"}
+            >
+              {busy === "set-sources" ? "Saving…" : "Save source selection"}
+            </Button>
+          </div>
+          <div className="source-selector-list">
+            {filteredSources.map((source) => (
+              <label
+                key={source._id}
+                className={`source-selector-row${selectedSources.includes(source._id) ? " source-selector-row--selected" : ""}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={selectedSources.includes(source._id)}
+                  disabled={!canEdit}
+                  onChange={() =>
+                    setSelectedSources((current) =>
+                      current.includes(source._id)
+                        ? current.filter((sourceId) => sourceId !== source._id)
+                        : [...current, source._id],
+                    )
+                  }
+                />
+                <span className="source-type-icon">
+                  <Database size={17} />
+                </span>
+                <div>
+                  <strong>{source.name}</strong>
+                  <small>
+                    {source.type} · {source._id}
+                  </small>
+                </div>
+                <StatusBadge>{source.status || "Linked"}</StatusBadge>
+              </label>
             ))}
+          </div>
+          <div className="panel-footer-actions">
+            <p>
+              <Sparkle size={16} /> Only selected records will be used and cited
+              in the report.
+            </p>
+            <Button
+              icon={MagicWand}
+              onClick={() => runAction("generate", {}, "draft")}
+              disabled={
+                !canEdit || !report.sources?.length || busy === "generate"
+              }
+            >
+              {busy === "generate" ? "Generating…" : "Generate report draft"}
+            </Button>
           </div>
         </SectionCard>
       )}
-      {tab === "approval" && (
+
+      {tab === "draft" && (
         <div role="tabpanel">
-          <div className="dashboard-grid">
+          <SectionCard
+            title="Draft report"
+            subtitle="Edit the assisted draft, assign section owners and save it for review"
+          >
+            <div className="report-toolbar report-toolbar--end">
+              <p>
+                <Sparkle size={16} /> Generated text is provisional and always
+                requires named human review.
+              </p>
+              <Button
+                variant="secondary"
+                icon={MagicWand}
+                onClick={() => runAction("generate", {}, "draft")}
+                disabled={!canEdit || busy === "generate"}
+              >
+                Generate missing sections
+              </Button>
+              <Button
+                icon={FloppyDisk}
+                onClick={saveDraft}
+                disabled={!canEdit || busy === "save-draft"}
+              >
+                {busy === "save-draft"
+                  ? "Saving…"
+                  : "Save and continue to review"}
+              </Button>
+            </div>
+            <div className="report-section-editors">
+              {draftSections.map((section, index) => (
+                <article key={section.id}>
+                  <header>
+                    <div>
+                      <span>Section {index + 1}</span>
+                      <strong>{section.name}</strong>
+                    </div>
+                    <StatusBadge>{section.status}</StatusBadge>
+                  </header>
+                  <label className="field">
+                    <span>Section owner</span>
+                    <select
+                      value={section.ownerId || ""}
+                      disabled={!canEdit}
+                      onChange={(event) =>
+                        setDraftSections((current) =>
+                          current.map((item) =>
+                            item.id === section.id
+                              ? { ...item, ownerId: event.target.value }
+                              : item,
+                          ),
+                        )
+                      }
+                    >
+                      <option value="">Select owner</option>
+                      {users.data.map((user) => (
+                        <option key={user._id} value={user._id}>
+                          {user.name} · {user.roleLabel}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span>Narrative</span>
+                    <textarea
+                      rows={7}
+                      value={section.narrative || ""}
+                      disabled={!canEdit}
+                      onChange={(event) =>
+                        setDraftSections((current) =>
+                          current.map((item) =>
+                            item.id === section.id
+                              ? { ...item, narrative: event.target.value }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                    <small>
+                      {(section.narrative || "").length} characters ·{" "}
+                      {section.generated
+                        ? "assisted first draft"
+                        : "human-authored or edited"}
+                    </small>
+                  </label>
+                  {section.blocker && (
+                    <p className="section-blocker">
+                      <ShieldWarning size={16} /> {section.blocker}
+                    </p>
+                  )}
+                </article>
+              ))}
+            </div>
+          </SectionCard>
+        </div>
+      )}
+
+      {tab === "review" && (
+        <div className="report-review-layout" role="tabpanel">
+          <ReportDocumentPreview
+            report={{ ...report, sections: draftSections }}
+            users={users.data}
+            sources={linkedSources}
+          />
+          <aside>
             <SectionCard
               title="Approval gate"
-              subtitle="Every blocker must be resolved before approval"
+              subtitle="Resolve every blocking check before approval"
             >
-              <div className="blocker-list">
+              <div className="blocker-list blocker-list--actions">
                 {blockers.length ? (
-                  blockers.map((item) => (
-                    <article key={item.name}>
+                  blockers.map((section) => (
+                    <article key={section.id || section.name}>
                       <ShieldWarning size={20} />
                       <div>
-                        <strong>{item.blocker}</strong>
-                        <small>{item.name} · named owner required</small>
+                        <strong>{section.blocker}</strong>
+                        <small>
+                          {section.name} · owner{" "}
+                          {users.data.find(
+                            (user) => user._id === section.ownerId,
+                          )?.name || "required"}
+                        </small>
                       </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          setResolutionSection(section);
+                          setResolutionNote("");
+                        }}
+                        disabled={!canEdit}
+                      >
+                        Resolve
+                      </Button>
                     </article>
                   ))
                 ) : (
                   <article>
                     <CheckCircle size={20} />
                     <div>
-                      <strong>No blockers remain</strong>
-                      <small>Ready for named approval</small>
+                      <strong>No section blockers remain</strong>
+                      <small>
+                        Run through the remaining quality checks below.
+                      </small>
                     </div>
                   </article>
                 )}
               </div>
+              <div className="approval-checks">
+                {qualityChecks.map((check) => (
+                  <p
+                    key={check.id}
+                    className={`approval-check approval-check--${check.status.toLowerCase()}`}
+                  >
+                    <span>{check.status === "Ready" ? "✓" : "!"}</span>
+                    {check.label}
+                  </p>
+                ))}
+              </div>
+              <div className="approval-actions">
+                {blockingIssueCount > 0 && (
+                  <p id="approval-help">
+                    {blockingIssueCount} blocking issue
+                    {blockingIssueCount === 1 ? "" : "s"} must be resolved
+                    before approval.
+                  </p>
+                )}
+                <Button
+                  icon={SealCheck}
+                  onClick={() => runAction("approve", {}, "export")}
+                  disabled={
+                    !canWrite(currentUser, "reports") ||
+                    busy === "approve" ||
+                    blockingIssueCount > 0 ||
+                    ["Approved", "Submitted"].includes(report.status)
+                  }
+                  aria-describedby="approval-help"
+                >
+                  {report.status === "Approved"
+                    ? "Approved"
+                    : busy === "approve"
+                      ? "Approving…"
+                      : "Approve report"}
+                </Button>
+              </div>
             </SectionCard>
+          </aside>
+        </div>
+      )}
+
+      {tab === "export" && (
+        <div className="report-review-layout" role="tabpanel">
+          <ReportDocumentPreview
+            report={{ ...report, sections: draftSections }}
+            users={users.data}
+            sources={linkedSources}
+          />
+          <aside>
             <SectionCard
-              title="Review record"
-              subtitle="Version and accountable approver"
+              title="Export and submit"
+              subtitle="Download the controlled version and retain its status"
             >
-              <dl className="detail-list">
+              <div className="export-panel">
+                <FileArrowDown size={34} />
+                <strong>
+                  {["Approved", "Submitted"].includes(report.status)
+                    ? "Approved PDF is ready"
+                    : "Draft PDF preview"}
+                </strong>
+                <p>
+                  {["Approved", "Submitted"].includes(report.status)
+                    ? `Version ${report.version} includes the approval record and source register.`
+                    : "The PDF will be clearly marked as an unapproved draft."}
+                </p>
+                <Button
+                  icon={FileArrowDown}
+                  onClick={download}
+                  disabled={busy === "download"}
+                >
+                  {busy === "download"
+                    ? "Preparing PDF…"
+                    : `Download ${["Approved", "Submitted"].includes(report.status) ? "approved" : "draft"} PDF`}
+                </Button>
+                <Button
+                  variant="secondary"
+                  icon={PaperPlaneTilt}
+                  onClick={() => runAction("submit", {}, "export")}
+                  disabled={
+                    report.status !== "Approved" ||
+                    !canWrite(currentUser, "reports") ||
+                    busy === "submit"
+                  }
+                >
+                  {report.status === "Submitted"
+                    ? "Submitted"
+                    : busy === "submit"
+                      ? "Saving…"
+                      : "Mark as submitted"}
+                </Button>
+                {!["Approved", "Submitted"].includes(report.status) && (
+                  <button
+                    className="link-button"
+                    type="button"
+                    onClick={() => setTab("review")}
+                  >
+                    Return to review and approval
+                  </button>
+                )}
+              </div>
+              <dl className="detail-list export-record">
                 <div>
                   <dt>Status</dt>
                   <dd>
@@ -843,35 +1704,81 @@ export function ReportDetailPage({ currentUser, showToast }) {
                   <dd>v{report.version}</dd>
                 </div>
                 <div>
-                  <dt>Submission</dt>
-                  <dd>{formatDate(report.submissionDate)}</dd>
+                  <dt>Approved by</dt>
+                  <dd>
+                    {report.approvedBy
+                      ? users.data.find(
+                          (user) => user._id === report.approvedBy,
+                        )?.name || report.approvedBy
+                      : "Pending"}
+                  </dd>
                 </div>
                 <div>
-                  <dt>Owner</dt>
+                  <dt>Submitted by</dt>
                   <dd>
-                    {users.data.find((user) => user._id === report.ownerId)
-                      ?.name || report.ownerId}
+                    {report.submittedBy
+                      ? users.data.find(
+                          (user) => user._id === report.submittedBy,
+                        )?.name || report.submittedBy
+                      : "Not submitted"}
                   </dd>
                 </div>
               </dl>
             </SectionCard>
-          </div>
-          <SectionCard
-            title="Reporting workflow"
-            subtitle="Named approval is recorded before export"
-          >
-            <WorkflowSteps
-              steps={[
-                "Prepare sources",
-                "Draft with assistance",
-                "Review and approve",
-                "Export and submit",
-              ]}
-              current={report.status === "Approved" ? 3 : 2}
-            />
-          </SectionCard>
+          </aside>
         </div>
       )}
+
+      <Drawer
+        open={Boolean(resolutionSection)}
+        title="Resolve report blocker"
+        description="Record what changed. The named user and note will be retained in the audit trail."
+        onClose={() => setResolutionSection(null)}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => setResolutionSection(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              icon={CheckCircle}
+              onClick={resolveBlocker}
+              disabled={busy === "resolve-blocker"}
+            >
+              {busy === "resolve-blocker" ? "Saving…" : "Mark blocker resolved"}
+            </Button>
+          </>
+        }
+      >
+        {resolutionSection && (
+          <div className="resolution-form">
+            <div className="resolution-summary">
+              <ShieldWarning size={20} />
+              <div>
+                <strong>{resolutionSection.blocker}</strong>
+                <small>{resolutionSection.name}</small>
+              </div>
+            </div>
+            <label className="field">
+              <span>
+                Resolution note <i aria-hidden="true">*</i>
+              </span>
+              <textarea
+                rows={6}
+                value={resolutionNote}
+                onChange={(event) => setResolutionNote(event.target.value)}
+                placeholder="Describe the evidence, decision or update that resolved this blocker."
+              />
+              <small>
+                Minimum 8 characters. This note is attributed to{" "}
+                {currentUser.name}.
+              </small>
+            </label>
+          </div>
+        )}
+      </Drawer>
     </>
   );
 }
