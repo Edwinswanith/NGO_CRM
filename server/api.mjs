@@ -15,10 +15,24 @@ import {
   resolveReportSources,
   sourceDisplayName,
 } from "./reporting.mjs";
+import { actorFrom, recordAudit } from "./request-context.mjs";
+import { createContractRouter } from "./contract-router.mjs";
+import { demoPersonasEnabled, entraEnabled } from "./auth.mjs";
+import { createAssetRouter } from "./assets.mjs";
+import { createDeliveryRouter } from "./delivery-router.mjs";
+import { createReportIntelligenceRouter } from "./report-intelligence-router.mjs";
+import { createOutreachRouter } from "./outreach-router.mjs";
 
 const escapeRegex = (value = "") =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const idFor = (resource) => `${resource.slice(0, 4)}-${randomUUID()}`;
+const taskBoardStatuses = new Set([
+  "Due now",
+  "In progress",
+  "Waiting",
+  "Upcoming",
+  "Completed",
+]);
 
 function planDerivedFields(items = []) {
   const deliveryItems = items.filter((item) => item.kind !== "Milestone");
@@ -190,35 +204,6 @@ function buildReportPdf(report, users, sources) {
   });
 }
 
-async function actorFrom(req, db) {
-  const userId = req.header("x-user-id") || "usr-maya";
-  return (
-    (await db.collection("users").findOne({ _id: userId })) ||
-    (await db.collection("users").findOne({ _id: "usr-maya" }))
-  );
-}
-
-async function recordAudit(
-  db,
-  actor,
-  action,
-  resource,
-  resourceId,
-  summary,
-  details = {},
-) {
-  await db.collection("auditEvents").insertOne({
-    _id: `audit-${randomUUID()}`,
-    actorId: actor?._id ?? "system",
-    action,
-    resource,
-    resourceId,
-    summary,
-    details,
-    createdAt: new Date(),
-  });
-}
-
 async function dashboard(db, userId) {
   const [
     projects,
@@ -296,6 +281,12 @@ async function dashboard(db, userId) {
 export function createApiRouter(db) {
   const router = express.Router();
 
+  router.use(createAssetRouter(db));
+  router.use(createContractRouter(db));
+  router.use(createDeliveryRouter(db));
+  router.use(createReportIntelligenceRouter(db));
+  router.use(createOutreachRouter(db));
+
   router.get("/health", async (_req, res) => {
     await db.command({ ping: 1 });
     res.json({
@@ -306,12 +297,28 @@ export function createApiRouter(db) {
   });
 
   router.get("/session/personas", async (_req, res) => {
+    if (!demoPersonasEnabled())
+      return res
+        .status(404)
+        .json({ error: "Development personas are disabled" });
     const users = await db
       .collection("users")
       .find({})
       .sort({ name: 1 })
       .toArray();
     res.json({ data: users });
+  });
+
+  router.get("/session", async (req, res) => {
+    const actor = await actorFrom(req, db);
+    res.json({
+      data: actor,
+      authentication: entraEnabled() ? "entra" : "demo",
+    });
+  });
+
+  router.post("/auth/logout", async (_req, res) => {
+    res.status(204).end();
   });
 
   router.get("/dashboard", async (req, res) => {
@@ -408,10 +415,31 @@ export function createApiRouter(db) {
     const actor = await actorFrom(req, db);
     if (!can(actor.role, "write", resource))
       return res.status(403).json({ error: "Not permitted" });
+    if (resource === "events" && !String(req.body?.projectId || "").trim())
+      return res.status(400).json({
+        error: "Select a project for this event",
+      });
     const parsed = validateCreate(resource, req.body);
+    if (resource === "events") {
+      const project = await db.collection("projects").findOne({
+        _id: parsed.projectId,
+        archived: { $ne: true },
+      });
+      if (!project)
+        return res.status(400).json({
+          error: "Select an active project for this event",
+        });
+    }
     const record = {
       _id: idFor(resource),
       ...cleanForWrite(parsed),
+      ...(resource === "events"
+        ? {
+            endDate: parsed.endDate || parsed.startDate,
+            trackingMode: parsed.trackingMode || "AGGREGATE",
+            version: 1,
+          }
+        : {}),
       createdAt: new Date(),
       updatedAt: new Date(),
       createdBy: actor._id,
@@ -520,6 +548,22 @@ export function createApiRouter(db) {
     if (resource === "tasks" && action === "complete") {
       update = { status: "Completed", completedAt: new Date() };
       summary = "Task completed";
+    } else if (resource === "tasks" && action === "move") {
+      if (existing.ownerId !== actor._id && actor.role !== "platform_admin")
+        return res
+          .status(403)
+          .json({ error: "Only the task owner can move this task" });
+      const nextStatus = String(req.body?.status || "").trim();
+      if (!taskBoardStatuses.has(nextStatus))
+        return res.status(400).json({
+          error: "Select a valid My Work column",
+        });
+      update = {
+        status: nextStatus,
+        completedAt: nextStatus === "Completed" ? new Date() : null,
+        completedBy: nextStatus === "Completed" ? actor._id : null,
+      };
+      summary = `Task moved to ${nextStatus}`;
     } else if (resource === "projects" && action === "save-plan-item") {
       const parsed = validatePlanItem(req.body);
       const itemId = parsed.id || `plan-${randomUUID()}`;

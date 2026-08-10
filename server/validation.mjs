@@ -85,6 +85,7 @@ const schemas = {
     .passthrough(),
   events: z
     .object({
+      projectId: id,
       name: text,
       type: text,
       ownerId: id,

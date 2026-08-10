@@ -7,16 +7,23 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import {
   MetricCard,
   ProgressBar,
+  SectionCard,
   StatusBadge,
   TabList,
   WorkflowSteps,
 } from "../../src/components/ui.jsx";
 import { RecordForm } from "../../src/components/RecordForm.jsx";
+import { EventDetailPage } from "../../src/pages/EventDetailPage.jsx";
+import { ProjectDetailPage } from "../../src/pages/ProjectDetailPage.jsx";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("shared product UI", () => {
   it("renders text and tone for status without relying on colour alone", () => {
@@ -40,6 +47,27 @@ describe("shared product UI", () => {
     render(<MetricCard value="18" label="Active projects" />);
     expect(screen.getByText("18")).toBeInTheDocument();
     expect(screen.getByText("Active projects")).toBeInTheDocument();
+  });
+  it("collapses completed sections with an accessible summary button", () => {
+    render(
+      <SectionCard
+        title="Technical diagnostics"
+        subtitle="633 source units accounted for"
+        collapsible
+        defaultCollapsed
+      >
+        <p>Specialist pipeline details</p>
+      </SectionCard>,
+    );
+
+    const toggle = screen.getByRole("button", {
+      name: /Technical diagnostics/i,
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Specialist pipeline details")).toBeNull();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Specialist pipeline details")).toBeInTheDocument();
   });
   it("labels every workflow stage", () => {
     render(
@@ -106,6 +134,20 @@ describe("shared product UI", () => {
     );
     expect(submit).not.toHaveBeenCalled();
   });
+  it("preserves a blank optional number instead of inventing zero", () => {
+    const submit = vi.fn();
+    render(
+      <RecordForm
+        open
+        title="Optional number"
+        fields={[{ key: "page", label: "PDF page", type: "number" }]}
+        onClose={() => {}}
+        onSubmit={submit}
+      />,
+    );
+    fireEvent.submit(document.querySelector("#record-form"));
+    expect(submit).toHaveBeenCalledWith({ page: "" });
+  });
   it("changes tab state with an explicit selected value", () => {
     function Fixture() {
       const [value, setValue] = React.useState("summary");
@@ -140,5 +182,92 @@ describe("shared product UI", () => {
     );
     fireEvent.keyDown(document, { key: "Escape" });
     expect(close).toHaveBeenCalledOnce();
+  });
+  it("renders the event detail route without unresolved component references", () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise(() => {})),
+    );
+    expect(() =>
+      render(
+        <MemoryRouter initialEntries={["/events/event-test"]}>
+          <Routes>
+            <Route
+              path="/events/:id"
+              element={
+                <EventDetailPage
+                  currentUser={{ _id: "usr-aisha", role: "events_manager" }}
+                  showToast={() => {}}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>,
+      ),
+    ).not.toThrow();
+    expect(screen.getByLabelText("Loading")).toBeInTheDocument();
+  });
+
+  it("renders a newly materialised contract project before its first weekly update", async () => {
+    const project = {
+      _id: "project-ed51f741cb37f793af",
+      name: "Testing 1",
+      type: "Business Support Programme",
+      managerId: "Raghul",
+      leadId: "Melanie Davidson",
+      reportingToId: "Edwin Swanith",
+      startDate: "2025-04-01T00:00:00.000Z",
+      dueDate: "2026-03-31T00:00:00.000Z",
+      status: "In progress",
+      health: "On track",
+      progress: 0,
+      source: "contract-intelligence",
+    };
+    const payloads = new Map([
+      ["/api/projects/project-ed51f741cb37f793af", { data: project }],
+      ["/api/tasks?projectId=project-ed51f741cb37f793af", { data: [] }],
+      ["/api/organisations", { data: [] }],
+      ["/api/users", { data: [] }],
+      [
+        "/api/projects/project-ed51f741cb37f793af/plan-items",
+        { data: [], meta: {} },
+      ],
+    ]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path) => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => payloads.get(String(path)),
+      })),
+    );
+    vi.stubGlobal("localStorage", {
+      getItem: () => "usr-hannah",
+      setItem: () => {},
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={["/projects/project-ed51f741cb37f793af"]}
+      >
+        <Routes>
+          <Route
+            path="/projects/:id"
+            element={
+              <ProjectDetailPage
+                currentUser={{ _id: "usr-hannah", role: "impact_officer" }}
+                showToast={() => {}}
+              />
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Testing 1" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Not scheduled")).toBeInTheDocument();
   });
 });

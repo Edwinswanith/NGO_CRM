@@ -21,13 +21,19 @@ import {
   Sparkle,
   UsersThree,
 } from "@phosphor-icons/react";
-import { downloadReportPdf, resources } from "../lib/api.js";
+import {
+  api,
+  downloadReportPdf,
+  openPrivateAsset,
+  resources,
+} from "../lib/api.js";
 import { useResource } from "../lib/hooks.js";
 import { DataTable } from "../components/DataTable.jsx";
 import { RecordForm } from "../components/RecordForm.jsx";
 import {
   Button,
   Drawer,
+  EmptyState,
   InlineError,
   LoadingState,
   MetricCard,
@@ -971,6 +977,452 @@ export function ReportsPage({ currentUser, showToast }) {
   );
 }
 
+const evidenceReportSteps = [
+  "Setup",
+  "Sources",
+  "Draft",
+  "Fact review",
+  "Approval",
+  "Export",
+];
+
+function evidenceReportStage(report) {
+  return (
+    {
+      SETUP: 0,
+      SOURCES: 1,
+      DRAFT: 2,
+      FACT_REVIEW: 3,
+      APPROVAL: 4,
+      EXPORT: 5,
+    }[report.workflowStage || report.status] ?? 0
+  );
+}
+
+function EvidenceBackedReportDetail({
+  report,
+  currentUser,
+  showToast,
+  reload,
+}) {
+  const navigate = useNavigate();
+  const [claims, setClaims] = useState([]);
+  const [reportPhotos, setReportPhotos] = useState([]);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState(null);
+
+  const loadClaims = async () => {
+    try {
+      const response = await api(`/reports/${report._id}/claims`);
+      setClaims(response.data);
+      setError(null);
+    } catch (reason) {
+      setError(reason.message);
+    }
+  };
+
+  useEffect(() => {
+    loadClaims();
+  }, [report._id, report.status]);
+
+  useEffect(() => {
+    if (report.status !== "SETUP") {
+      setReportPhotos([]);
+      return;
+    }
+    api(`/projects/${report.projectId}/report-assets`)
+      .then((response) => setReportPhotos(response.data))
+      .catch((reason) => setError(reason.message));
+  }, [report._id, report.projectId, report.status]);
+
+  const toggleReportPhoto = async (assetId, selected) => {
+    if (
+      selected &&
+      !(report.selectedAssetIds || []).includes(assetId) &&
+      (report.selectedAssetIds || []).length >= 6
+    ) {
+      showToast("Select no more than six report photographs", "danger");
+      return;
+    }
+    setBusy("sources");
+    try {
+      const current = new Set(report.selectedAssetIds || []);
+      if (selected) current.add(assetId);
+      else current.delete(assetId);
+      await api(`/reports/${report._id}/sources`, {
+        method: "PATCH",
+        body: {
+          selectedAssetIds: [...current],
+          expectedVersion: report.version,
+        },
+      });
+      showToast(
+        selected
+          ? "Verified photograph added to this report version"
+          : "Photograph removed from this report version",
+      );
+      await reload();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const run = async (action) => {
+    setBusy(action);
+    try {
+      await api(`/reports/${report._id}/actions/${action}`, {
+        method: "POST",
+        body: {},
+      });
+      showToast(
+        action === "snapshot"
+          ? "Immutable source snapshot created"
+          : action === "generate"
+            ? "Source-linked claims generated"
+            : action === "verify-facts"
+              ? "All report facts verified"
+              : "Report approved for controlled export",
+      );
+      await reload();
+      await loadClaims();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const exportReport = async (format) => {
+    setBusy(format);
+    try {
+      const response = await api(`/reports/${report._id}/exports`, {
+        method: "POST",
+        body: { format },
+      });
+      await openPrivateAsset(response.data._id);
+      showToast(`${format} report generated from the approved snapshot`);
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const createNewVersion = async () => {
+    setBusy("new-version");
+    try {
+      const response = await api(`/reports/${report._id}/actions/new-version`, {
+        method: "POST",
+        body: { asOf: new Date().toISOString() },
+      });
+      showToast("New report version created with a fresh as-of date");
+      navigate(`/reports/${response.data._id}`);
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const stage = evidenceReportStage(report);
+  const canSnapshot =
+    report.status === "SETUP" &&
+    [
+      "programme_manager",
+      "impact_officer",
+      "events_manager",
+      "platform_admin",
+    ].includes(currentUser?.role);
+  const canGenerate =
+    report.status === "SOURCES" &&
+    [
+      "programme_manager",
+      "impact_officer",
+      "events_manager",
+      "platform_admin",
+    ].includes(currentUser?.role);
+  const canVerify =
+    report.status === "DRAFT" &&
+    ["impact_officer", "platform_admin"].includes(currentUser?.role);
+  const canApprove =
+    report.status === "FACT_REVIEW" &&
+    ["programme_manager", "platform_admin"].includes(currentUser?.role);
+  const blockers = report.readinessBlockers || [];
+
+  return (
+    <>
+      <PageHeader
+        eyebrow="Reports / Evidence-backed workflow"
+        title={report.name}
+        description={`${report.reportingPeriod} · ${report.audience} · immutable as-of ${formatDate(report.asOf)}`}
+        action={
+          <div className="action-row">
+            <Button
+              variant="secondary"
+              icon={ArrowLeft}
+              onClick={() => navigate("/reports")}
+            >
+              Reports
+            </Button>
+            {canSnapshot && (
+              <Button
+                icon={Database}
+                disabled={Boolean(busy)}
+                onClick={() => run("snapshot")}
+              >
+                Create fact snapshot
+              </Button>
+            )}
+            {canGenerate && (
+              <Button
+                icon={MagicWand}
+                disabled={Boolean(busy)}
+                onClick={() => run("generate")}
+              >
+                Generate claims
+              </Button>
+            )}
+            {canVerify && (
+              <Button
+                icon={SealCheck}
+                disabled={Boolean(busy) || blockers.length > 0}
+                onClick={() => run("verify-facts")}
+              >
+                Verify facts
+              </Button>
+            )}
+            {canApprove && (
+              <Button
+                icon={CheckCircle}
+                disabled={Boolean(busy)}
+                onClick={() => run("approve")}
+              >
+                Approve report
+              </Button>
+            )}
+            {report.status === "APPROVED" && (
+              <>
+                <Button
+                  variant="ghost"
+                  disabled={Boolean(busy)}
+                  onClick={createNewVersion}
+                >
+                  New version
+                </Button>
+                <Button
+                  variant="secondary"
+                  icon={FileArrowDown}
+                  disabled={Boolean(busy)}
+                  onClick={() => exportReport("DOCX")}
+                >
+                  DOCX
+                </Button>
+                <Button
+                  icon={FileArrowDown}
+                  disabled={Boolean(busy)}
+                  onClick={() => exportReport("PDF")}
+                >
+                  PDF
+                </Button>
+              </>
+            )}
+          </div>
+        }
+      >
+        <StatusBadge>{report.status.replaceAll("_", " ")}</StatusBadge>
+        <StatusBadge tone={blockers.length ? "danger" : "positive"}>
+          {blockers.length
+            ? `${blockers.length} blocker(s)`
+            : `${report.readiness}% ready`}
+        </StatusBadge>
+      </PageHeader>
+      <SectionCard
+        title="Controlled report generation"
+        subtitle="Numbers are calculated once in the immutable fact pack; narrative claims can only cite that snapshot"
+      >
+        <WorkflowSteps steps={evidenceReportSteps} current={stage} />
+      </SectionCard>
+      {report.status === "SETUP" && (
+        <SectionCard
+          title="Optional report photographs"
+          subtitle="Photographs are excluded by default. Select up to six verified event images with publication consent before the fact snapshot is locked."
+        >
+          {reportPhotos.length ? (
+            <div className="report-photo-list">
+              {reportPhotos.map((asset) => (
+                <label key={asset._id}>
+                  <input
+                    type="checkbox"
+                    checked={(report.selectedAssetIds || []).includes(
+                      asset._id,
+                    )}
+                    disabled={
+                      Boolean(busy) ||
+                      !canSnapshot ||
+                      (!(report.selectedAssetIds || []).includes(asset._id) &&
+                        (report.selectedAssetIds || []).length >= 6)
+                    }
+                    onChange={(event) =>
+                      toggleReportPhoto(asset._id, event.target.checked)
+                    }
+                  />
+                  <span>
+                    <strong>{asset.name}</strong>
+                    <small>
+                      {asset.eventName} · verified and publication-consented
+                    </small>
+                  </span>
+                </label>
+              ))}
+            </div>
+          ) : (
+            <EmptyState
+              title="No publishable photographs available"
+              description="Verify an event photograph and record publication consent in the event evidence workspace to make it selectable here."
+            />
+          )}
+        </SectionCard>
+      )}
+      <div className="metric-grid evidence-report-metrics">
+        <MetricCard
+          icon={Gauge}
+          value={`${report.readiness}%`}
+          label="Readiness"
+          note="Evidence and approval gates"
+          tone="blue"
+        />
+        <MetricCard
+          icon={Database}
+          value={report.snapshotId ? "Locked" : "Pending"}
+          label="Fact snapshot"
+          note="Future project edits do not change it"
+        />
+        <MetricCard
+          icon={LinkSimple}
+          value={claims.length}
+          label="Source-linked claims"
+          note="Every factual statement keeps provenance"
+          tone="purple"
+        />
+        <MetricCard
+          icon={ShieldWarning}
+          value={blockers.length}
+          label="Readiness blockers"
+          note="Must be resolved before fact verification"
+          tone="coral"
+        />
+      </div>
+      {error && <InlineError message={error} onRetry={loadClaims} />}
+      {blockers.length > 0 && (
+        <SectionCard
+          title="Readiness blockers"
+          subtitle="Resolve these in the owning event, evidence, obligation or finance record"
+        >
+          <div className="report-blocker-grid">
+            {blockers.map((blocker, index) => (
+              <article key={`${blocker.code}-${blocker.recordId}-${index}`}>
+                <ShieldWarning size={19} />
+                <div>
+                  <strong>{blocker.code.replaceAll("_", " ")}</strong>
+                  <small>Source record {blocker.recordId}</small>
+                </div>
+              </article>
+            ))}
+          </div>
+        </SectionCard>
+      )}
+      <SectionCard
+        title="Report claims and provenance"
+        subtitle="The verifier reviews facts, units and exact source versions—not an untraceable block of AI prose"
+      >
+        {claims.length ? (
+          <DataTable
+            rows={claims}
+            columns={[
+              {
+                key: "text",
+                label: "Claim",
+                render: (value, row) => (
+                  <div className="primary-cell">
+                    <strong>{value}</strong>
+                    <small>{row.factKey}</small>
+                  </div>
+                ),
+              },
+              {
+                key: "value",
+                label: "Value",
+                render: (value, row) =>
+                  `${value}${row.unit === "percent" ? "%" : ` ${row.unit}`}`,
+              },
+              {
+                key: "sourceRecordIds",
+                label: "Sources",
+                render: (value, row) => (
+                  <div className="primary-cell">
+                    <strong>{value.length} record(s)</strong>
+                    <small>
+                      {row.sourceVersions?.length || 0} version reference(s)
+                    </small>
+                  </div>
+                ),
+              },
+              {
+                key: "verificationStatus",
+                label: "Fact review",
+                render: (value) => <StatusBadge>{value}</StatusBadge>,
+              },
+              {
+                key: "publicationStatus",
+                label: "Publication",
+                render: (value) => <StatusBadge>{value}</StatusBadge>,
+              },
+            ]}
+          />
+        ) : (
+          <EmptyState
+            title={
+              report.snapshotId
+                ? "No claims generated yet"
+                : "Create the immutable fact snapshot first"
+            }
+            description={
+              report.snapshotId
+                ? "Generate source-linked claims from the locked fact pack."
+                : "The snapshot freezes project, Gantt, event, output, evidence and approved finance values for this report version."
+            }
+          />
+        )}
+      </SectionCard>
+      <SectionCard
+        title="Separation of duties"
+        subtitle="Funder-facing reports require distinct named actors"
+      >
+        <dl className="detail-list separation-list">
+          <div>
+            <dt>Generator</dt>
+            <dd>{report.generatedBy || "Not assigned"}</dd>
+          </div>
+          <div>
+            <dt>Fact verifier</dt>
+            <dd>{report.factVerifiedBy || "Impact review pending"}</dd>
+          </div>
+          <div>
+            <dt>Final approver</dt>
+            <dd>{report.approvedBy || "Approval pending"}</dd>
+          </div>
+          <div>
+            <dt>Snapshot version</dt>
+            <dd>{report.snapshotId || "Not created"}</dd>
+          </div>
+        </dl>
+      </SectionCard>
+    </>
+  );
+}
+
 export function ReportDetailPage({ currentUser, showToast }) {
   const { id } = useParams();
   const [report, setReport] = useState(null);
@@ -1070,6 +1522,16 @@ export function ReportDetailPage({ currentUser, showToast }) {
 
   if (error) return <InlineError message={error} onRetry={() => load()} />;
   if (!report) return <LoadingState rows={9} />;
+  if (report.workflowStage) {
+    return (
+      <EvidenceBackedReportDetail
+        report={report}
+        currentUser={currentUser}
+        showToast={showToast}
+        reload={() => load()}
+      />
+    );
+  }
 
   const linkedSources = (report.sources || []).map(
     (sourceId) =>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { can } from "../../server/catalog.mjs";
+import { can, canAction } from "../../server/catalog.mjs";
 import { canWrite } from "../../src/lib/permissions.js";
 
 describe("role permissions", () => {
@@ -19,5 +19,18 @@ describe("role permissions", () => {
     expect(canWrite({ role: "membership_manager" }, "memberships")).toBe(true);
     expect(canWrite({ role: "membership_manager" }, "projects")).toBe(false);
     expect(canWrite({ role: "events_manager" }, "campaigns")).toBe(true);
+  });
+});
+
+describe("sensitive action permissions", () => {
+  it("separates operational and impact contract approval", () => {
+    expect(canAction("programme_manager", "contract.reviewOperational")).toBe(
+      true,
+    );
+    expect(canAction("programme_manager", "contract.reviewImpact")).toBe(false);
+    expect(canAction("impact_officer", "contract.reviewImpact")).toBe(true);
+    expect(canAction("membership_manager", "contract.upload")).toBe(false);
+    expect(canAction("events_manager", "asset.verify")).toBe(false);
+    expect(canAction("impact_officer", "asset.verify")).toBe(true);
   });
 });

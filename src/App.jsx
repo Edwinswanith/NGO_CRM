@@ -3,6 +3,11 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "./components/AppShell.jsx";
 import { LoadingState, Toast } from "./components/ui.jsx";
 import { api, getSelectedUserId, setSelectedUserId } from "./lib/api.js";
+import {
+  entraConfigured,
+  loginWithMicrosoft,
+  logoutFromMicrosoft,
+} from "./lib/auth-client.js";
 
 const loadPage = (loader, name) =>
   lazy(() => loader().then((module) => ({ default: module[name] })));
@@ -70,12 +75,31 @@ const AdministrationPage = loadPage(
   () => import("./pages/AdministrationPage.jsx"),
   "AdministrationPage",
 );
+const ContractImportsPage = loadPage(
+  () => import("./pages/ContractImportsPage.jsx"),
+  "ContractImportsPage",
+);
+const ContractImportDetailPage = loadPage(
+  () => import("./pages/ContractImportsPage.jsx"),
+  "ContractImportDetailPage",
+);
+const EventDetailPage = loadPage(
+  () => import("./pages/EventDetailPage.jsx"),
+  "EventDetailPage",
+);
 
 function Application() {
   const [personas, setPersonas] = useState([]);
   const [currentUser, setCurrentUser] = useState(null);
   const [toast, setToast] = useState(null);
+  const [authError, setAuthError] = useState(null);
   useEffect(() => {
+    if (entraConfigured) {
+      api("/session")
+        .then((payload) => setCurrentUser(payload.data))
+        .catch((reason) => setAuthError(reason.message));
+      return;
+    }
     api("/session/personas")
       .then((payload) => {
         setPersonas(payload.data);
@@ -84,7 +108,7 @@ function Application() {
             payload.data[0],
         );
       })
-      .catch(() => {});
+      .catch((reason) => setAuthError(reason.message));
   }, []);
   useEffect(() => {
     if (!toast) return;
@@ -101,11 +125,37 @@ function Application() {
   };
   const showToast = (message, tone = "positive") => setToast({ message, tone });
   const shared = { currentUser, showToast };
+  if (entraConfigured && !currentUser) {
+    return (
+      <main className="auth-gate">
+        <img
+          src="/assets/connected-growth-lab-sidebar-light.png"
+          alt="Connected Growth Lab"
+        />
+        <div>
+          <span className="eyebrow">Secure workspace</span>
+          <h1>Sign in to Connected Growth Lab</h1>
+          <p>
+            Use your organisation Microsoft account to access contracts, project
+            delivery and approved reports.
+          </p>
+          {authError && <p className="auth-gate__error">{authError}</p>}
+          <button
+            className="button button--primary"
+            onClick={loginWithMicrosoft}
+          >
+            Continue with Microsoft
+          </button>
+        </div>
+      </main>
+    );
+  }
   return (
     <AppShell
       currentUser={currentUser}
       personas={personas}
       onPersonaChange={switchPersona}
+      onLogout={entraConfigured ? logoutFromMicrosoft : null}
     >
       <Suspense fallback={<LoadingState rows={9} />}>
         <Routes>
@@ -121,11 +171,20 @@ function Application() {
           <Route path="/programmes" element={<ProgrammesPage {...shared} />} />
           <Route path="/projects" element={<ProjectsPage {...shared} />} />
           <Route
+            path="/contract-imports"
+            element={<ContractImportsPage {...shared} />}
+          />
+          <Route
+            path="/contract-imports/:id"
+            element={<ContractImportDetailPage {...shared} />}
+          />
+          <Route
             path="/projects/:id"
             element={<ProjectDetailPage {...shared} />}
           />
           <Route path="/my-work" element={<MyWorkPage {...shared} />} />
           <Route path="/events" element={<EventsPage {...shared} />} />
+          <Route path="/events/:id" element={<EventDetailPage {...shared} />} />
           <Route path="/campaigns" element={<CampaignsPage {...shared} />} />
           <Route path="/network" element={<NetworkPage {...shared} />} />
           <Route path="/membership" element={<MembershipPage {...shared} />} />

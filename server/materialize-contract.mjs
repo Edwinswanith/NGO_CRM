@@ -1,0 +1,292 @@
+import { createHash } from "node:crypto";
+import { publishOutboxEvent } from "./outbox.mjs";
+
+function stableId(prefix, importId, index) {
+  const suffix = createHash("sha256")
+    .update(`${importId}:${prefix}:${index}`)
+    .digest("hex")
+    .slice(0, 18);
+  return `${prefix}-${suffix}`;
+}
+
+function fieldValue(field, fallback = null) {
+  return field?.value ?? fallback;
+}
+
+function dateOrNull(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? null : date;
+}
+
+async function replaceMany(collection, records, session) {
+  for (const record of records) {
+    await collection.replaceOne({ _id: record._id }, record, {
+      upsert: true,
+      session,
+    });
+  }
+}
+
+export async function materializeApprovedImport(db, importRecord, actor) {
+  if (importRecord.state !== "APPROVED")
+    throw new Error("Both approvals are required before materialisation");
+  const proposal = importRecord.proposal;
+  if (!proposal) throw new Error("The approved extraction proposal is missing");
+
+  const importId = importRecord._id;
+  const contractId = stableId("contract", importId, 0);
+  const projectId = stableId("project", importId, 0);
+  const now = new Date();
+  const project = {
+    _id: projectId,
+    contractId,
+    contractImportId: importId,
+    name: fieldValue(proposal.project.name, "Untitled contract project"),
+    type: fieldValue(proposal.project.type, "Programme delivery"),
+    description: fieldValue(proposal.project.description, ""),
+    managerId: fieldValue(proposal.project.managerId, actor._id),
+    leadId: fieldValue(proposal.project.leadId),
+    reportingToId: fieldValue(proposal.project.reportingToId),
+    startDate: dateOrNull(fieldValue(proposal.project.startDate)),
+    dueDate: dateOrNull(fieldValue(proposal.project.endDate)),
+    status: "In progress",
+    health: "On track",
+    planHealth: "On track",
+    priority: "High",
+    progress: 0,
+    source: "contract-intelligence",
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+    createdBy: actor._id,
+  };
+  const contract = {
+    _id: contractId,
+    importId,
+    projectId,
+    name: project.name,
+    status: "ACTIVE",
+    assetIds: importRecord.assetIds,
+    authorityOrder: importRecord.authorityOrder || [],
+    startDate: project.startDate,
+    endDate: project.dueDate,
+    version: 1,
+    approvedAt: now,
+    approvals: importRecord.approvals,
+    createdAt: now,
+    createdBy: actor._id,
+  };
+  const obligationIds = new Map();
+  const obligations = (proposal.obligations || []).map((item, index) => {
+    const _id = stableId("obligation", importId, index);
+    obligationIds.set(item.id, _id);
+    return {
+      ...item,
+      _id,
+      proposalId: item.id,
+      contractId,
+      projectId,
+      status: "Active",
+      version: 1,
+      createdAt: now,
+      createdBy: actor._id,
+    };
+  });
+  const commitmentIds = new Map();
+  const commitments = (proposal.eventCommitments || []).map((item, index) => {
+    const _id = stableId("commitment", importId, index);
+    commitmentIds.set(item.id, _id);
+    return {
+      ...item,
+      _id,
+      proposalId: item.id,
+      contractId,
+      projectId,
+      obligationId: obligationIds.get(item.obligationId) || item.obligationId,
+      targetCount: Number(item.targetCount) || 0,
+      scheduledCount: (proposal.events || []).filter(
+        (event) => event.commitmentId === item.id,
+      ).length,
+      deliveredCount: 0,
+      cancelledCount: 0,
+      status: "ACTIVE",
+      version: 1,
+      createdAt: now,
+      createdBy: actor._id,
+    };
+  });
+  const eventIds = new Map();
+  const commitmentByProposalId = new Map(
+    (proposal.eventCommitments || []).map((item) => [item.id, item]),
+  );
+  const events = (proposal.events || []).map((item, index) => {
+    const _id = stableId("event", importId, index);
+    eventIds.set(item.id, _id);
+    return {
+      ...item,
+      _id,
+      contractId,
+      projectId,
+      commitmentId: commitmentIds.get(item.commitmentId) || item.commitmentId,
+      obligationId: obligationIds.get(item.obligationId) || item.obligationId,
+      ownerId: item.ownerId || project.managerId,
+      type: item.type || "Contract event",
+      startDate: dateOrNull(item.startDate),
+      endDate: dateOrNull(item.endDate || item.startDate),
+      capacity: Number(item.capacity) || 0,
+      evidenceRequirements:
+        item.evidenceRequirements ||
+        commitmentByProposalId.get(item.commitmentId)?.evidenceRequirements ||
+        [],
+      version: 1,
+      createdAt: now,
+      createdBy: actor._id,
+    };
+  });
+  const plans = (proposal.planItems || []).map((item, index) => ({
+    ...item,
+    _id: stableId("plan", importId, index),
+    id: stableId("plan", importId, index),
+    contractId,
+    projectId,
+    obligationId: obligationIds.get(item.obligationId) || item.obligationId,
+    linkedRecordId:
+      item.linkedRecordType === "eventCommitment"
+        ? commitmentIds.get(item.linkedRecordId) || item.linkedRecordId
+        : item.linkedRecordType === "event"
+          ? eventIds.get(item.linkedRecordId) || item.linkedRecordId
+          : item.linkedRecordId,
+    startDate: dateOrNull(item.startDate),
+    endDate: dateOrNull(item.endDate),
+    ownerId: item.ownerId || project.managerId,
+    version: 1,
+    createdAt: now,
+    createdBy: actor._id,
+  }));
+  const outputs = (proposal.outputs || []).map((item, index) => ({
+    _id: stableId("output", importId, index),
+    contractId,
+    projectId,
+    code: item.code || `OUTPUT-${index + 1}`,
+    name: item.name,
+    description: item.description || "",
+    targetValue: item.targetValue,
+    targetUnit: item.targetUnit,
+    quantity: 0,
+    reportingPeriod: item.reportingPeriod,
+    evidenceRequirements: item.evidenceRequirements || [],
+    sourceRefs: item.sourceRefs || [],
+    status: "Draft",
+    version: 1,
+    createdAt: now,
+    createdBy: actor._id,
+  }));
+  const finance = proposal.finance
+    ? [
+        {
+          _id: stableId("finance", importId, 0),
+          contractId,
+          projectId,
+          period: "Contract total",
+          contractValue: proposal.finance.contractValue,
+          budget:
+            proposal.finance.approvedBudget ??
+            proposal.finance.contractValue ??
+            null,
+          currency: proposal.finance.currency || "GBP",
+          matchFunding: proposal.finance.matchFunding,
+          actual: null,
+          forecast: null,
+          variance: null,
+          sourceRefs: proposal.finance.sourceRefs || [],
+          status: "Pending approval",
+          version: 1,
+          createdAt: now,
+          createdBy: actor._id,
+        },
+      ]
+    : [];
+  const workbookDefinition = {
+    _id: stableId("workbook", importId, 0),
+    importId,
+    contractId,
+    projectId,
+    modules: [
+      "summary",
+      "obligations",
+      "plan",
+      ...(commitments.length ? ["events"] : []),
+      ...(proposal.reporting?.modules || []).filter(Boolean),
+      "outputs",
+      "evidence",
+      "finance",
+      "performance",
+    ].filter((value, index, values) => values.indexOf(value) === index),
+    adapter: "medilink-ukspf-v1",
+    version: 1,
+    createdAt: now,
+    createdBy: actor._id,
+  };
+  const outbox = {
+    _id: stableId("outbox", importId, 0),
+    idempotencyKey: `${importId}:materialized:1`,
+    type: "contract.materialized",
+    aggregateId: contractId,
+    payload: { importId, contractId, projectId },
+    status: "PENDING",
+    createdAt: now,
+  };
+
+  const session = db.client.startSession();
+  try {
+    await session.withTransaction(async () => {
+      await db
+        .collection("contracts")
+        .replaceOne({ _id: contractId }, contract, { upsert: true, session });
+      await db
+        .collection("projects")
+        .replaceOne({ _id: projectId }, project, { upsert: true, session });
+      await replaceMany(
+        db.collection("contractObligations"),
+        obligations,
+        session,
+      );
+      await replaceMany(
+        db.collection("eventCommitments"),
+        commitments,
+        session,
+      );
+      await replaceMany(db.collection("events"), events, session);
+      await replaceMany(db.collection("projectPlanItems"), plans, session);
+      await replaceMany(db.collection("outputs"), outputs, session);
+      await replaceMany(db.collection("financialSummaries"), finance, session);
+      await db
+        .collection("workbookDefinitions")
+        .replaceOne({ _id: workbookDefinition._id }, workbookDefinition, {
+          upsert: true,
+          session,
+        });
+      await db
+        .collection("outboxEvents")
+        .replaceOne({ _id: outbox._id }, outbox, { upsert: true, session });
+      await db.collection("contractImports").updateOne(
+        { _id: importId, state: "APPROVED" },
+        {
+          $set: {
+            state: "ACTIVE",
+            contractId,
+            projectId,
+            materializedAt: now,
+            updatedAt: now,
+          },
+        },
+        { session },
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
+  await publishOutboxEvent(db, outbox._id);
+  return { contractId, projectId };
+}

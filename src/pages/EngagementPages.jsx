@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   CalendarBlank,
   Checks,
@@ -206,7 +206,10 @@ export function ProgrammesPage({ currentUser, showToast }) {
 }
 
 export function EventsPage({ currentUser, showToast }) {
-  const [open, setOpen] = useState(false);
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const requestedProjectId = searchParams.get("projectId") || "";
+  const [open, setOpen] = useState(() => searchParams.get("create") === "1");
   const [saving, setSaving] = useState(false);
   const [suggestedEventDate] = useState(() => {
     const date = new Date();
@@ -214,10 +217,16 @@ export function EventsPage({ currentUser, showToast }) {
     return date.toISOString().slice(0, 10);
   });
   const { data, loading, error, reload } = useResource("events");
+  const { data: projects, error: projectError } = useResource("projects", {
+    limit: 500,
+  });
+  const projectById = Object.fromEntries(
+    projects.map((project) => [project._id, project]),
+  );
   const create = async (payload) => {
     setSaving(true);
     try {
-      await resources.create("events", {
+      const result = await resources.create("events", {
         ...payload,
         ownerId: currentUser._id,
         registrations: 0,
@@ -225,8 +234,8 @@ export function EventsPage({ currentUser, showToast }) {
         campaignReach: 0,
       });
       setOpen(false);
-      showToast("Event created");
-      await reload();
+      showToast("Event created and linked to its project");
+      navigate(`/events/${result.data._id}`);
     } catch (reason) {
       showToast(reason.message, "danger");
     } finally {
@@ -280,7 +289,9 @@ export function EventsPage({ currentUser, showToast }) {
           tone="purple"
         />
       </div>
-      {error && <InlineError message={error} onRetry={reload} />}
+      {(error || projectError) && (
+        <InlineError message={error || projectError} onRetry={reload} />
+      )}
       <SectionCard
         title="Event operations"
         subtitle="Registration, readiness and outcome ownership"
@@ -288,6 +299,7 @@ export function EventsPage({ currentUser, showToast }) {
         <DataTable
           loading={loading}
           rows={data}
+          onRowClick={(row) => navigate(`/events/${row._id}`)}
           columns={[
             {
               key: "name",
@@ -300,6 +312,12 @@ export function EventsPage({ currentUser, showToast }) {
                   </small>
                 </div>
               ),
+            },
+            {
+              key: "projectId",
+              label: "Project",
+              render: (value) =>
+                projectById[value]?.name || "Project not assigned",
             },
             {
               key: "startDate",
@@ -339,6 +357,17 @@ export function EventsPage({ currentUser, showToast }) {
         title="Create event"
         description="Set the operational information required before publication."
         fields={[
+          {
+            key: "projectId",
+            label: "Project",
+            type: "select",
+            options: projects.map((project) => ({
+              value: project._id,
+              label: project.name,
+            })),
+            required: true,
+            full: true,
+          },
           { key: "name", label: "Event name", required: true },
           {
             key: "type",
@@ -364,7 +393,11 @@ export function EventsPage({ currentUser, showToast }) {
             required: true,
           },
         ]}
-        initialValues={{ status: "Planning", startDate: suggestedEventDate }}
+        initialValues={{
+          projectId: requestedProjectId,
+          status: "Planning",
+          startDate: suggestedEventDate,
+        }}
         onClose={() => setOpen(false)}
         onSubmit={create}
         busy={saving}

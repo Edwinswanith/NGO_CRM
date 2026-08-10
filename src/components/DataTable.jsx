@@ -29,9 +29,9 @@ export function DataTable({
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => (
+          {rows.map((row, index) => (
             <tr
-              key={row._id}
+              key={row._id || row.id || row.code || `row-${index}`}
               onClick={() => onRowClick?.(row)}
               className={onRowClick ? "data-row--clickable" : ""}
             >

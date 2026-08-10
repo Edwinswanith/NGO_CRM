@@ -9,3 +9,7 @@ design-qa-evidence/
 *.log
 .DS_Store
 .vercel/
+/.swc
+.local-store/
+.vercel
+.env*

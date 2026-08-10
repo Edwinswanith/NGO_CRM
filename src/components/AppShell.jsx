@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
   Bell,
@@ -14,6 +14,7 @@ import {
   Megaphone,
   Network,
   OfficeChair,
+  SignOut,
   SquaresFour,
   UsersThree,
   X,
@@ -36,16 +37,96 @@ const navigation = [
   { to: "/administration", label: "Administration", icon: GearSix },
 ];
 
-export function AppShell({ children, currentUser, personas, onPersonaChange }) {
+function containKeyboardFocus(event, container) {
+  if (event.key !== "Tab" || !container) return;
+  const focusable = [
+    ...container.querySelectorAll(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ].filter((element) => !element.hidden && element.offsetParent !== null);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable.at(-1);
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+export function AppShell({
+  children,
+  currentUser,
+  personas,
+  onPersonaChange,
+  onLogout,
+}) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
+  const menuButtonRef = useRef(null);
+  const sidebarRef = useRef(null);
+  const menuWasOpen = useRef(false);
+  const searchButtonRef = useRef(null);
+  const searchDialogRef = useRef(null);
+  const searchWasOpen = useRef(false);
+  const searchReturnTarget = useRef(null);
   const navigate = useNavigate();
   const location = useLocation();
 
   useEffect(() => setMobileOpen(false), [location.pathname]);
+  useEffect(() => {
+    if (mobileOpen) {
+      menuWasOpen.current = true;
+      requestAnimationFrame(() =>
+        sidebarRef.current
+          ?.querySelector('[aria-label="Close navigation"]')
+          ?.focus(),
+      );
+      return;
+    }
+    if (menuWasOpen.current) {
+      menuWasOpen.current = false;
+      menuButtonRef.current?.focus();
+    }
+  }, [mobileOpen]);
+  useEffect(() => {
+    if (searchOpen) {
+      searchWasOpen.current = true;
+      searchReturnTarget.current = document.activeElement;
+      requestAnimationFrame(() =>
+        searchDialogRef.current?.querySelector("input")?.focus(),
+      );
+      return;
+    }
+    if (searchWasOpen.current) {
+      searchWasOpen.current = false;
+      const target = searchReturnTarget.current;
+      if (target?.isConnected && target.offsetParent !== null) target.focus();
+      else if (searchButtonRef.current?.offsetParent !== null)
+        searchButtonRef.current?.focus();
+      else menuButtonRef.current?.focus();
+      searchReturnTarget.current = null;
+    }
+  }, [searchOpen]);
+  useEffect(() => {
+    const handleShortcut = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+      if (event.key !== "Escape") return;
+      if (searchOpen) setSearchOpen(false);
+      else if (notificationsOpen) setNotificationsOpen(false);
+      else if (mobileOpen) setMobileOpen(false);
+    };
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, [mobileOpen, notificationsOpen, searchOpen]);
   useEffect(() => {
     if (query.trim().length < 2) return setResults([]);
     const timer = setTimeout(
@@ -98,9 +179,12 @@ export function AppShell({ children, currentUser, personas, onPersonaChange }) {
   return (
     <div className="app-shell">
       <button
+        ref={menuButtonRef}
         className="mobile-menu-button"
         onClick={() => setMobileOpen(true)}
         aria-label="Open navigation"
+        aria-controls="primary-sidebar"
+        aria-expanded={mobileOpen}
       >
         <List size={22} />
       </button>
@@ -108,10 +192,21 @@ export function AppShell({ children, currentUser, personas, onPersonaChange }) {
         <button
           className="mobile-scrim"
           aria-label="Close navigation"
+          tabIndex={-1}
           onClick={() => setMobileOpen(false)}
         />
       )}
-      <aside className={`sidebar ${mobileOpen ? "sidebar--open" : ""}`}>
+      <aside
+        id="primary-sidebar"
+        ref={sidebarRef}
+        className={`sidebar ${mobileOpen ? "sidebar--open" : ""}`}
+        role={mobileOpen ? "dialog" : undefined}
+        aria-modal={mobileOpen ? "true" : undefined}
+        aria-label={mobileOpen ? "Primary navigation" : undefined}
+        onKeyDown={(event) =>
+          mobileOpen && containKeyboardFocus(event, sidebarRef.current)
+        }
+      >
         <div className="sidebar-brand">
           <img
             src="/assets/connected-growth-lab-sidebar-light.png"
@@ -144,23 +239,38 @@ export function AppShell({ children, currentUser, personas, onPersonaChange }) {
           <Avatar name={currentUser?.name} />
           <label>
             <span>{currentUser?.name || "Loading user"}</span>
-            <select
-              aria-label="Switch test persona"
-              value={currentUser?._id || ""}
-              onChange={(event) => onPersonaChange(event.target.value)}
-            >
-              {personas.map((persona) => (
-                <option key={persona._id} value={persona._id}>
-                  {persona.roleLabel}
-                </option>
-              ))}
-            </select>
+            {personas.length ? (
+              <select
+                aria-label="Switch test persona"
+                value={currentUser?._id || ""}
+                onChange={(event) => onPersonaChange(event.target.value)}
+              >
+                {personas.map((persona) => (
+                  <option key={persona._id} value={persona._id}>
+                    {persona.roleLabel}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <small>{currentUser?.roleLabel || currentUser?.role}</small>
+            )}
           </label>
+          {onLogout && (
+            <button
+              className="persona-logout"
+              aria-label="Sign out"
+              title="Sign out"
+              onClick={onLogout}
+            >
+              <SignOut size={18} />
+            </button>
+          )}
         </div>
       </aside>
       <div className="app-main">
         <header className="topbar">
           <button
+            ref={searchButtonRef}
             className="topbar-search"
             aria-label="Search everything"
             onClick={() => setSearchOpen(true)}
@@ -223,10 +333,14 @@ export function AppShell({ children, currentUser, personas, onPersonaChange }) {
           }
         >
           <section
+            ref={searchDialogRef}
             className="search-dialog"
             role="dialog"
             aria-modal="true"
             aria-label="Search everything"
+            onKeyDown={(event) =>
+              containKeyboardFocus(event, searchDialogRef.current)
+            }
           >
             <header>
               <SearchField

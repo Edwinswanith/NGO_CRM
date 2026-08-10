@@ -9,6 +9,12 @@ export function formatDate(value, options = {}) {
   }).format(date);
 }
 
+export function formatDateInput(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString().slice(0, 10);
+}
+
 export function daysUntil(value) {
   if (!value) return null;
   const today = new Date("2026-08-03T00:00:00Z");

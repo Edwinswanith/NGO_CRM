@@ -1,4 +1,9 @@
 const selectedUserKey = "connected-growth-selected-user";
+let accessTokenProvider = null;
+
+export function setAccessTokenProvider(provider) {
+  accessTokenProvider = provider;
+}
 
 export function getSelectedUserId() {
   return localStorage.getItem(selectedUserKey) || "usr-maya";
@@ -8,12 +13,25 @@ export function setSelectedUserId(userId) {
   localStorage.setItem(selectedUserKey, userId);
 }
 
+function authHeaders() {
+  return accessTokenProvider
+    ? accessTokenProvider().then((accessToken) =>
+        accessToken
+          ? { authorization: `Bearer ${accessToken}` }
+          : { "x-user-id": getSelectedUserId() },
+      )
+    : Promise.resolve({ "x-user-id": getSelectedUserId() });
+}
+
 export async function api(path, options = {}) {
+  const accessToken = accessTokenProvider ? await accessTokenProvider() : null;
   const response = await fetch(`/api${path}`, {
     ...options,
     headers: {
       "content-type": "application/json",
-      "x-user-id": getSelectedUserId(),
+      ...(accessToken
+        ? { authorization: `Bearer ${accessToken}` }
+        : { "x-user-id": getSelectedUserId() }),
       ...(options.headers || {}),
     },
     body:
@@ -21,15 +39,60 @@ export async function api(path, options = {}) {
         ? JSON.stringify(options.body)
         : options.body,
   });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok)
-    throw new Error(payload.error || "The request could not be completed");
+  const contentType = response.headers.get("content-type") || "";
+  const payload = contentType.includes("application/json")
+    ? await response.json().catch(() => ({}))
+    : {};
+  if (!response.ok) {
+    const error = new Error(
+      payload.error || "The request could not be completed",
+    );
+    error.status = response.status;
+    error.details = payload;
+    throw error;
+  }
+  if (!contentType.includes("application/json"))
+    throw new Error("The service returned an unexpected response");
+  return payload;
+}
+
+export async function uploadLocalAsset(
+  file,
+  { ownerId, confidentiality = "RESTRICTED" } = {},
+) {
+  const headers = await authHeaders();
+  const response = await fetch("/api/assets/upload-local", {
+    method: "POST",
+    headers: {
+      ...headers,
+      "content-type": file.type,
+      "x-file-name": encodeURIComponent(file.name),
+      "x-owner-id": ownerId,
+      "x-confidentiality": confidentiality,
+    },
+    body: file,
+  });
+  const contentType = response.headers.get("content-type") || "";
+  const payload = contentType.includes("application/json")
+    ? await response.json().catch(() => ({}))
+    : {};
+  if (!response.ok) {
+    const error = new Error(
+      payload.error || "The local file could not be stored",
+    );
+    error.status = response.status;
+    error.details = payload;
+    throw error;
+  }
   return payload;
 }
 
 export async function downloadReportPdf(id, filename = "report.pdf") {
+  const accessToken = accessTokenProvider ? await accessTokenProvider() : null;
   const response = await fetch(`/api/reports/${id}/export`, {
-    headers: { "x-user-id": getSelectedUserId() },
+    headers: accessToken
+      ? { authorization: `Bearer ${accessToken}` }
+      : { "x-user-id": getSelectedUserId() },
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
@@ -44,6 +107,23 @@ export async function downloadReportPdf(id, filename = "report.pdf") {
   link.click();
   link.remove();
   URL.revokeObjectURL(url);
+}
+
+export async function openPrivateAsset(assetId) {
+  const headers = await authHeaders();
+  const response = await fetch(`/api/assets/${assetId}/download`, { headers });
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok)
+      throw new Error(payload.error || "The private asset could not be opened");
+    window.open(payload.data.url, "_blank", "noopener,noreferrer");
+    return payload.data;
+  }
+  if (!response.ok) throw new Error("The private asset could not be opened");
+  const url = URL.createObjectURL(await response.blob());
+  window.open(url, "_blank", "noopener,noreferrer");
+  return { url };
 }
 
 export const resources = {

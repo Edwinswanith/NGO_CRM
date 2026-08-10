@@ -9,12 +9,13 @@ import {
   Plus,
   ShieldWarning,
 } from "@phosphor-icons/react";
-import { resources } from "../lib/api.js";
+import { api, resources } from "../lib/api.js";
 import { DataTable } from "../components/DataTable.jsx";
 import { RecordForm } from "../components/RecordForm.jsx";
 import {
   ActivityItem,
   Button,
+  Drawer,
   EmptyState,
   InlineError,
   LoadingState,
@@ -25,9 +26,26 @@ import {
   TabList,
   WorkflowSteps,
 } from "../components/ui.jsx";
-import { formatDate } from "../lib/format.js";
+import { formatDate, formatDateInput } from "../lib/format.js";
 import { canWrite } from "../lib/permissions.js";
 import { GanttPlan } from "../components/GanttPlan.jsx";
+import { ProjectWorkbook } from "../components/ProjectWorkbook.jsx";
+import { ProjectEvents } from "../components/ProjectEvents.jsx";
+import { ProjectCompanies } from "../components/ProjectCompanies.jsx";
+
+const projectViews = [
+  "overview",
+  "companies",
+  "plan",
+  "workbook",
+  "events",
+  "tasks",
+  "milestones",
+  "risks",
+  "decisions",
+  "files",
+  "updates",
+];
 
 export function ProjectDetailPage({ currentUser, showToast }) {
   const { id } = useParams();
@@ -36,22 +54,38 @@ export function ProjectDetailPage({ currentUser, showToast }) {
   const [state, setState] = useState(null);
   const [error, setError] = useState(null);
   const [tab, setTab] = useState(
-    searchParams.get("view") === "plan" ? "plan" : "overview",
+    projectViews.includes(searchParams.get("view"))
+      ? searchParams.get("view")
+      : "overview",
   );
   const [updateOpen, setUpdateOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [planBusy, setPlanBusy] = useState("");
   const [planAddRequest, setPlanAddRequest] = useState(0);
+  const [baselineOpen, setBaselineOpen] = useState(false);
+  const [reschedule, setReschedule] = useState(null);
   const load = async () => {
     try {
-      const [project, tasks, orgs, users] = await Promise.all([
+      const [project, tasks, orgs, users, plan] = await Promise.all([
         resources.get("projects", id),
         resources.list("tasks", { projectId: id }),
         resources.list("organisations"),
         resources.list("users"),
+        api(`/projects/${id}/plan-items`).catch((reason) =>
+          reason.status === 404 ? null : Promise.reject(reason),
+        ),
       ]);
+      const projectRecord = project.data;
+      if (plan) {
+        projectRecord.planItems = plan.data.map((item) => ({
+          ...item,
+          id: item._id || item.id,
+        }));
+        projectRecord.planBaseline = plan.meta?.baseline || null;
+        projectRecord.criticalPathIds = plan.meta?.criticalPathIds || [];
+      }
       setState({
-        project: project.data,
+        project: projectRecord,
         tasks: tasks.data,
         orgs: orgs.data,
         users: users.data,
@@ -99,13 +133,29 @@ export function ProjectDetailPage({ currentUser, showToast }) {
   const savePlanItem = async (payload) => {
     setPlanBusy("item");
     try {
-      const result = await resources.action(
-        "projects",
-        id,
-        "save-plan-item",
-        payload,
-      );
-      showToast(result.message);
+      try {
+        await api(
+          payload.id
+            ? `/projects/${id}/plan-items/${payload.id}`
+            : `/projects/${id}/plan-items`,
+          {
+            method: payload.id ? "PATCH" : "POST",
+            body: Object.fromEntries(
+              Object.entries(payload).filter(([key]) => key !== "id"),
+            ),
+          },
+        );
+      } catch (reason) {
+        if (reason.status !== 404) throw reason;
+        const result = await resources.action(
+          "projects",
+          id,
+          "save-plan-item",
+          payload,
+        );
+        showToast(result.message);
+      }
+      showToast(payload.id ? "Schedule item updated" : "Schedule item added");
       await load();
     } catch (reason) {
       showToast(reason.message, "danger");
@@ -114,12 +164,120 @@ export function ProjectDetailPage({ currentUser, showToast }) {
       setPlanBusy("");
     }
   };
-  const baselinePlan = async () => {
+  const baselinePlan = async ({ note }) => {
     setPlanBusy("baseline");
     try {
-      const result = await resources.action("projects", id, "baseline-plan");
-      showToast(result.message);
+      try {
+        await api(`/projects/${id}/plan/actions/baseline`, {
+          method: "POST",
+          body: { note },
+        });
+        showToast("Immutable project baseline recorded");
+      } catch (reason) {
+        if (reason.status !== 404) throw reason;
+        const result = await resources.action("projects", id, "baseline-plan");
+        showToast(result.message);
+      }
+      setBaselineOpen(false);
       await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setPlanBusy("");
+    }
+  };
+  const previewReschedule = async (payload, shiftDependants = false) => {
+    setPlanBusy("reschedule");
+    try {
+      const response = await api(
+        `/projects/${id}/plan/actions/reschedule-preview`,
+        {
+          method: "POST",
+          body: {
+            itemId: payload.id,
+            startDate: payload.startDate,
+            endDate: payload.endDate,
+            shiftDependants,
+          },
+        },
+      );
+      setReschedule({ payload, preview: response.data });
+    } catch (reason) {
+      showToast(reason.message, "danger");
+      throw reason;
+    } finally {
+      setPlanBusy("");
+    }
+  };
+  const applyReschedule = async (shiftDependants) => {
+    setPlanBusy("reschedule");
+    try {
+      let preview = reschedule.preview;
+      if (preview.shiftDependants !== shiftDependants) {
+        const response = await api(
+          `/projects/${id}/plan/actions/reschedule-preview`,
+          {
+            method: "POST",
+            body: {
+              itemId: reschedule.payload.id,
+              startDate: reschedule.payload.startDate,
+              endDate: reschedule.payload.endDate,
+              shiftDependants,
+            },
+          },
+        );
+        preview = response.data;
+      }
+      await api(`/projects/${id}/plan/actions/apply-reschedule`, {
+        method: "POST",
+        body: { preview },
+      });
+      const refreshed = await api(`/projects/${id}/plan-items`);
+      const moved = refreshed.data.find(
+        (item) => (item._id || item.id) === reschedule.payload.id,
+      );
+      if (moved) {
+        await api(`/projects/${id}/plan-items/${reschedule.payload.id}`, {
+          method: "PATCH",
+          body: {
+            ...Object.fromEntries(
+              Object.entries(reschedule.payload).filter(
+                ([key]) => !["id", "expectedVersion"].includes(key),
+              ),
+            ),
+            expectedVersion: moved.version,
+          },
+        });
+      }
+      showToast(
+        shiftDependants
+          ? "Schedule and dependent tasks moved"
+          : "Schedule item moved; dependent dates were retained",
+      );
+      setReschedule(null);
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setPlanBusy("");
+    }
+  };
+  const createEvidenceReport = async () => {
+    setPlanBusy("report");
+    try {
+      const response = await api("/reports", {
+        method: "POST",
+        body: {
+          evidenceBacked: true,
+          projectId: id,
+          name: `${state.project.name} delivery report`,
+          type: "Project status",
+          reportingPeriod: `As at ${new Date().toLocaleDateString("en-GB")}`,
+          audience: "Funder and approved stakeholders",
+          asOf: new Date().toISOString(),
+        },
+      });
+      navigate(`/reports/${response.data._id}`);
     } catch (reason) {
       showToast(reason.message, "danger");
     } finally {
@@ -153,7 +311,7 @@ export function ProjectDetailPage({ currentUser, showToast }) {
               <Button
                 variant="secondary"
                 icon={GitBranch}
-                onClick={baselinePlan}
+                onClick={() => setBaselineOpen(true)}
                 disabled={
                   !canWrite(currentUser, "projects") || planBusy === "baseline"
                 }
@@ -202,7 +360,10 @@ export function ProjectDetailPage({ currentUser, showToast }) {
         onChange={setTab}
         items={[
           { value: "overview", label: "Overview" },
+          { value: "companies", label: "Companies" },
           { value: "plan", label: "Plan" },
+          { value: "workbook", label: "Workbook" },
+          { value: "events", label: "Events" },
           { value: "tasks", label: "Tasks" },
           { value: "milestones", label: "Milestones" },
           { value: "risks", label: "Risks & issues" },
@@ -215,7 +376,9 @@ export function ProjectDetailPage({ currentUser, showToast }) {
         <div className="record-summary">
           <div>
             <small>Project manager</small>
-            <strong>{manager?.name}</strong>
+            <strong>
+              {manager?.name || project.managerId || "Not assigned"}
+            </strong>
           </div>
           <div>
             <small>Sponsor</small>
@@ -228,8 +391,10 @@ export function ProjectDetailPage({ currentUser, showToast }) {
           <div>
             <small>Next milestone</small>
             <strong>
-              {project.nextMilestone} ·{" "}
-              {formatDate(project.nextMilestoneDate, { year: false })}
+              {project.nextMilestone || "Not scheduled"}
+              {project.nextMilestoneDate
+                ? ` · ${formatDate(project.nextMilestoneDate, { year: false })}`
+                : ""}
             </strong>
           </div>
         </div>
@@ -381,11 +546,31 @@ export function ProjectDetailPage({ currentUser, showToast }) {
           busy={Boolean(planBusy)}
           addRequest={planAddRequest}
           onSave={savePlanItem}
-          onCreateReport={() =>
-            navigate(
-              `/reports?create=1&type=Project&scopeId=${id}&name=${encodeURIComponent(`${project.name} delivery report`)}`,
-            )
-          }
+          onPreviewReschedule={previewReschedule}
+          onCreateReport={createEvidenceReport}
+        />
+      )}
+      {tab === "companies" && (
+        <ProjectCompanies
+          project={project}
+          users={state.users}
+          currentUser={currentUser}
+          showToast={showToast}
+        />
+      )}
+      {tab === "workbook" && (
+        <ProjectWorkbook
+          projectId={id}
+          currentUser={currentUser}
+          showToast={showToast}
+        />
+      )}
+      {tab === "events" && (
+        <ProjectEvents
+          project={project}
+          users={state.users}
+          canManage={canWrite(currentUser, "events")}
+          showToast={showToast}
         />
       )}
       {tab === "tasks" && (
@@ -601,6 +786,78 @@ export function ProjectDetailPage({ currentUser, showToast }) {
         </SectionCard>
       )}
       <RecordForm
+        open={baselineOpen}
+        title="Record an immutable plan baseline"
+        description="Explain the approved planning point. Future schedule changes are compared against this snapshot."
+        fields={[
+          {
+            key: "note",
+            label: "Baseline reason",
+            type: "textarea",
+            required: true,
+            full: true,
+            validate: (value) =>
+              value?.trim().length < 8
+                ? "Give a reason of at least 8 characters"
+                : null,
+          },
+        ]}
+        initialValues={{ note: "Approved delivery plan baseline" }}
+        onClose={() => setBaselineOpen(false)}
+        onSubmit={baselinePlan}
+        busy={planBusy === "baseline"}
+        submitLabel="Record baseline"
+      />
+      <Drawer
+        open={Boolean(reschedule)}
+        title="Review schedule impact"
+        description="Choose whether this date change should move only the selected item or also shift its downstream dependants."
+        onClose={() => setReschedule(null)}
+        footer={
+          <div className="action-row">
+            <Button variant="secondary" onClick={() => setReschedule(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={planBusy === "reschedule"}
+              onClick={() => applyReschedule(false)}
+            >
+              Move only this item
+            </Button>
+            <Button
+              disabled={planBusy === "reschedule"}
+              onClick={() => applyReschedule(true)}
+            >
+              Shift dependent tasks
+            </Button>
+          </div>
+        }
+      >
+        <div className="reschedule-preview">
+          <strong>
+            {reschedule?.preview.changes.length || 0} planned change(s)
+          </strong>
+          <p>
+            The initial preview keeps downstream dates fixed. Selecting “Shift
+            dependent tasks” recalculates the preview server-side before it is
+            applied.
+          </p>
+          {reschedule?.preview.changes.map((change) => (
+            <article key={change.id}>
+              <span>{change.name || change.id}</span>
+              <small>
+                {String(change.from.startDate).slice(0, 10)} –{" "}
+                {String(change.from.endDate).slice(0, 10)}
+                {" → "}
+                {String(change.to.startDate).slice(0, 10)} –{" "}
+                {String(change.to.endDate).slice(0, 10)}
+              </small>
+            </article>
+          ))}
+        </div>
+      </Drawer>
+      <RecordForm
         open={updateOpen}
         title="Record weekly update"
         description="Update delivery health, progress and the next control point in one transaction."
@@ -639,10 +896,8 @@ export function ProjectDetailPage({ currentUser, showToast }) {
         initialValues={{
           health: project.health,
           progress: project.progress,
-          nextMilestone: project.nextMilestone,
-          nextMilestoneDate: new Date(project.nextMilestoneDate)
-            .toISOString()
-            .slice(0, 10),
+          nextMilestone: project.nextMilestone || "",
+          nextMilestoneDate: formatDateInput(project.nextMilestoneDate),
         }}
         onClose={() => setUpdateOpen(false)}
         onSubmit={saveUpdate}

@@ -82,6 +82,309 @@ describe("connected MongoDB API", { concurrency: false }, () => {
     await db.collection("auditEvents").deleteMany({ resourceId: id });
   });
 
+  test("requires every newly created event to reference an existing project", async () => {
+    const marker = `Project linked event ${Date.now()}`;
+    const eventInput = {
+      name: marker,
+      type: "Workshop",
+      ownerId: "usr-aisha",
+      status: "Planning",
+      startDate: "2026-09-22",
+      venue: "Innovation Hub",
+      capacity: 40,
+      registrations: 0,
+      attended: 0,
+      campaignReach: 0,
+    };
+    try {
+      const missingProject = await request(app)
+        .post("/api/events")
+        .set(as("usr-aisha"))
+        .send(eventInput);
+      assert.equal(missingProject.status, 400);
+      assert.match(missingProject.body.error, /select a project/i);
+
+      const unknownProject = await request(app)
+        .post("/api/events")
+        .set(as("usr-aisha"))
+        .send({ ...eventInput, projectId: "proj-does-not-exist" });
+      assert.equal(unknownProject.status, 400);
+      assert.match(unknownProject.body.error, /project/i);
+
+      const created = await request(app)
+        .post("/api/events")
+        .set(as("usr-aisha"))
+        .send({ ...eventInput, projectId: "proj-showcase" })
+        .expect(201);
+      assert.equal(created.body.data.projectId, "proj-showcase");
+
+      const projectEvents = await request(app)
+        .get("/api/events?projectId=proj-showcase")
+        .set(as("usr-aisha"))
+        .expect(200);
+      assert.ok(
+        projectEvents.body.data.some(
+          (event) => event._id === created.body.data._id,
+        ),
+      );
+    } finally {
+      const records = await db
+        .collection("events")
+        .find({ name: marker })
+        .project({ _id: 1 })
+        .toArray();
+      const ids = records.map((record) => record._id);
+      await db.collection("events").deleteMany({ _id: { $in: ids } });
+      await db
+        .collection("auditEvents")
+        .deleteMany({ resourceId: { $in: ids } });
+    }
+  });
+
+  test("allows a legacy event to be linked once but prevents moving it between projects", async () => {
+    const eventId = `event-legacy-link-${Date.now()}`;
+    await db.collection("events").insertOne({
+      _id: eventId,
+      name: "Legacy unlinked workshop",
+      type: "Workshop",
+      ownerId: "usr-aisha",
+      status: "PLANNING",
+      startDate: new Date("2026-09-24T09:00:00Z"),
+      endDate: new Date("2026-09-24T16:00:00Z"),
+      venue: "Innovation Hub",
+      capacity: 30,
+      trackingMode: "AGGREGATE",
+      version: 1,
+    });
+    try {
+      const linked = await request(app)
+        .patch(`/api/events/${eventId}`)
+        .set(as("usr-aisha"))
+        .send({ expectedVersion: 1, projectId: "proj-showcase" })
+        .expect(200);
+      assert.equal(linked.body.data.projectId, "proj-showcase");
+
+      const moved = await request(app)
+        .patch(`/api/events/${eventId}`)
+        .set(as("usr-aisha"))
+        .send({ expectedVersion: 2, projectId: "proj-diagnostic" });
+      assert.equal(moved.status, 409);
+      assert.match(moved.body.error, /cannot be moved/i);
+    } finally {
+      await db.collection("events").deleteOne({ _id: eventId });
+      await db.collection("eventAttendanceSummaries").deleteMany({ eventId });
+    }
+  });
+
+  test("manages a project's company outreach, contacts, interactions, support and idempotent imports", async () => {
+    const suffix = String(Date.now());
+    const createdIds = [];
+    const companyNumber = `91${suffix.slice(-6)}`;
+    const importNumber = `82${suffix.slice(-6)}`;
+    try {
+      const company = await request(app)
+        .post("/api/projects/proj-diagnostic/companies")
+        .set(as("usr-maya"))
+        .send({
+          companyName: `Outreach Labs ${suffix}`,
+          companyNumber,
+          website: `https://outreach-${suffix}.example`,
+          sector: "HealthTech",
+          ownerId: "usr-maya",
+          stage: "TO_CONTACT",
+          primaryContactName: "Alex Morgan",
+          primaryContactEmail: `alex-${suffix}@example.org`,
+        })
+        .expect(201);
+      createdIds.push(
+        company.body.data._id,
+        company.body.data.organisationId,
+        company.body.data.primaryContact._id,
+      );
+
+      const secondContact = await request(app)
+        .post(
+          `/api/projects/proj-diagnostic/companies/${company.body.data._id}/contacts`,
+        )
+        .set(as("usr-maya"))
+        .send({
+          name: "Priya Shah",
+          email: `priya-${suffix}@example.org`,
+          role: "Operations Director",
+          isPrimary: false,
+        })
+        .expect(201);
+      createdIds.push(secondContact.body.data._id);
+
+      const interaction = await request(app)
+        .post(
+          `/api/projects/proj-diagnostic/companies/${company.body.data._id}/interactions`,
+        )
+        .set(as("usr-maya"))
+        .send({
+          type: "EMAIL_SENT",
+          occurredAt: "2026-08-10T09:30:00.000Z",
+          contactId: secondContact.body.data._id,
+          subject: "Business support follow-up",
+          notes: "Shared the programme eligibility information.",
+          direction: "OUTBOUND",
+          responseStatus: "AWAITING_RESPONSE",
+          nextAction: "Check whether Priya wants to apply",
+          followUpAt: "2026-08-17T09:30:00.000Z",
+          confidentiality: "INTERNAL",
+        })
+        .expect(201);
+      createdIds.push(interaction.body.data._id, interaction.body.data.taskId);
+
+      const support = await request(app)
+        .post(
+          `/api/projects/proj-diagnostic/companies/${company.body.data._id}/support-activities`,
+        )
+        .set(as("usr-maya"))
+        .send({
+          type: "ADVISORY_SESSION",
+          occurredAt: "2026-08-10T10:30:00.000Z",
+          durationMinutes: 45,
+          method: "ONLINE",
+          need: "Commercial planning",
+          intervention: "Reviewed routes to market and immediate actions.",
+          outcome: "Company agreed a three-step action plan.",
+          evidence: "Adviser session note",
+          indicatorCode: "BUSINESS_SUPPORTED",
+          reportable: true,
+        })
+        .expect(201);
+      createdIds.push(support.body.data._id);
+
+      const detail = await request(app)
+        .get(`/api/projects/proj-diagnostic/companies/${company.body.data._id}`)
+        .set(as("usr-maya"))
+        .expect(200);
+      assert.equal(detail.body.data.contacts.length, 2);
+      assert.equal(detail.body.data.interactions.length, 1);
+      assert.equal(detail.body.data.supportActivities.length, 1);
+      assert.equal(detail.body.data.totalSupportMinutes, 45);
+
+      const list = await request(app)
+        .get(`/api/projects/proj-diagnostic/outreach?q=Outreach&limit=20`)
+        .set(as("usr-maya"))
+        .expect(200);
+      assert.equal(list.body.meta.total, 1);
+      assert.equal(list.body.data[0].primaryContact.name, "Alex Morgan");
+      assert.equal(list.body.data[0].nextFollowUpAt.slice(0, 10), "2026-08-17");
+
+      const matchOrganisation = await request(app)
+        .post("/api/organisations")
+        .set(as("usr-maya"))
+        .send({
+          name: `Import Match ${suffix}`,
+          companyNumber: importNumber,
+          sector: "Technology",
+          stage: "Growth",
+          relationshipOwnerId: "usr-maya",
+        })
+        .expect(201);
+      createdIds.push(matchOrganisation.body.data._id);
+
+      const preview = await request(app)
+        .post("/api/projects/proj-diagnostic/company-imports/preview")
+        .set(as("usr-maya"))
+        .send({
+          fileName: "companies.csv",
+          rows: [
+            {
+              companyName: `Renamed import ${suffix}`,
+              companyNumber: importNumber,
+              contactName: "Morgan Lee",
+              contactEmail: `morgan-${suffix}@example.net`,
+            },
+            {
+              companyName: `Fresh import ${suffix}`,
+              website: `https://fresh-${suffix}.example`,
+              contactName: "Jo Green",
+              contactEmail: `jo-${suffix}@example.net`,
+            },
+          ],
+        })
+        .expect(201);
+      createdIds.push(preview.body.data._id);
+      assert.deepEqual(
+        preview.body.data.rows.map((row) => row.status),
+        ["MATCHED", "NEW"],
+      );
+
+      const committed = await request(app)
+        .post(
+          `/api/projects/proj-diagnostic/company-imports/${preview.body.data._id}/actions/commit`,
+        )
+        .set(as("usr-maya"))
+        .send({})
+        .expect(200);
+      assert.equal(committed.body.data.summary.linked, 2);
+      createdIds.push(...committed.body.data.createdRecordIds);
+
+      const repeated = await request(app)
+        .post(
+          `/api/projects/proj-diagnostic/company-imports/${preview.body.data._id}/actions/commit`,
+        )
+        .set(as("usr-maya"))
+        .send({})
+        .expect(200);
+      assert.equal(repeated.body.data.summary.linked, 2);
+      assert.equal(
+        await db.collection("projectCompanies").countDocuments({
+          importId: preview.body.data._id,
+        }),
+        2,
+      );
+    } finally {
+      const links = await db
+        .collection("projectCompanies")
+        .find({
+          projectId: "proj-diagnostic",
+          $or: [
+            { organisationId: { $in: createdIds } },
+            { importId: { $in: createdIds } },
+          ],
+        })
+        .toArray();
+      const linkIds = links.map((item) => item._id);
+      const orgIds = links.map((item) => item.organisationId);
+      const cleanupIds = [...new Set([...createdIds, ...linkIds, ...orgIds])];
+      await Promise.all([
+        db.collection("projectContacts").deleteMany({
+          $or: [
+            { projectCompanyId: { $in: linkIds } },
+            { _id: { $in: cleanupIds } },
+          ],
+        }),
+        db.collection("projectInteractions").deleteMany({
+          $or: [
+            { projectCompanyId: { $in: linkIds } },
+            { _id: { $in: cleanupIds } },
+          ],
+        }),
+        db.collection("supportActivities").deleteMany({
+          $or: [
+            { projectCompanyId: { $in: linkIds } },
+            { _id: { $in: cleanupIds } },
+          ],
+        }),
+        db
+          .collection("tasks")
+          .deleteMany({ projectCompanyId: { $in: linkIds } }),
+        db.collection("projectCompanies").deleteMany({ _id: { $in: linkIds } }),
+        db.collection("outreachImportJobs").deleteMany({
+          _id: { $in: cleanupIds },
+        }),
+        db.collection("organisations").deleteMany({ _id: { $in: cleanupIds } }),
+        db
+          .collection("auditEvents")
+          .deleteMany({ resourceId: { $in: cleanupIds } }),
+      ]);
+    }
+  });
+
   test("enforces role-aware writes", async () => {
     await request(app)
       .post("/api/projects")
@@ -132,6 +435,64 @@ describe("connected MongoDB API", { concurrency: false }, () => {
       .collection("auditEvents")
       .findOne({ resourceId: "task-evidence", action: "tasks.complete" });
     assert.equal(audit.actorId, "usr-maya");
+  });
+
+  test("moves an owned task between board columns with validated status and audit history", async () => {
+    const taskId = `task-board-move-${Date.now()}`;
+    await db.collection("tasks").insertOne({
+      _id: taskId,
+      title: "Board movement test",
+      type: "Project",
+      ownerId: "usr-maya",
+      status: "Due now",
+      priority: "Medium",
+      dueDate: new Date("2026-08-12T00:00:00Z"),
+    });
+    try {
+      const moved = await request(app)
+        .post(`/api/tasks/${taskId}/actions/move`)
+        .set(as("usr-maya"))
+        .send({ status: "In progress" })
+        .expect(200);
+      assert.equal(moved.body.data.status, "In progress");
+
+      await request(app)
+        .post(`/api/tasks/${taskId}/actions/move`)
+        .set(as("usr-maya"))
+        .send({ status: "Not a board column" })
+        .expect(400);
+
+      await request(app)
+        .post(`/api/tasks/${taskId}/actions/move`)
+        .set(as("usr-aisha"))
+        .send({ status: "Waiting" })
+        .expect(403);
+
+      const completed = await request(app)
+        .post(`/api/tasks/${taskId}/actions/move`)
+        .set(as("usr-maya"))
+        .send({ status: "Completed" })
+        .expect(200);
+      assert.ok(completed.body.data.completedAt);
+      assert.equal(completed.body.data.completedBy, "usr-maya");
+
+      const reopened = await request(app)
+        .post(`/api/tasks/${taskId}/actions/move`)
+        .set(as("usr-maya"))
+        .send({ status: "Waiting" })
+        .expect(200);
+      assert.equal(reopened.body.data.completedAt, null);
+      assert.equal(reopened.body.data.completedBy, null);
+
+      const audit = await db.collection("auditEvents").findOne({
+        resourceId: taskId,
+        action: "tasks.move",
+      });
+      assert.equal(audit.actorId, "usr-maya");
+    } finally {
+      await db.collection("tasks").deleteOne({ _id: taskId });
+      await db.collection("auditEvents").deleteMany({ resourceId: taskId });
+    }
   });
 
   test("persists Gantt plan items, dependencies and versioned baselines", async () => {
@@ -192,11 +553,38 @@ describe("connected MongoDB API", { concurrency: false }, () => {
     );
     assert.equal(baseline.body.data.planBaseline.createdBy, "usr-maya");
 
+    const collectionView = await request(app)
+      .get("/api/projects/proj-diagnostic/plan-items")
+      .set(as("usr-maya"))
+      .expect(200);
+    assert.ok(Array.isArray(collectionView.body.data));
+    assert.ok(
+      collectionView.body.data.some(
+        (item) => item.name === "Clinical adoption decision",
+      ),
+    );
+
     await request(app)
       .post("/api/projects/proj-diagnostic/actions/baseline-plan")
       .set(as("usr-eleanor"))
       .send({})
       .expect(403);
+  });
+
+  test("adapts legacy events to the controlled lifecycle and attendance model", async () => {
+    const event = await request(app)
+      .get("/api/events/evt-healthtech")
+      .set(as("usr-maya"))
+      .expect(200);
+    assert.equal(event.body.data.status, "REGISTRATION_OPEN");
+    assert.equal(event.body.data.trackingMode, "AGGREGATE");
+
+    const attendance = await request(app)
+      .get("/api/events/evt-healthtech/attendance-summary")
+      .set(as("usr-maya"))
+      .expect(200);
+    assert.equal(attendance.body.data.registrations, 264);
+    assert.equal(attendance.body.data.migratedFromLegacy, true);
   });
 
   test("verifies evidence and updates the connected output", async () => {

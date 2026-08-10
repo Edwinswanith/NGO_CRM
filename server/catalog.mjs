@@ -46,6 +46,32 @@ export const rolePermissions = {
   ],
 };
 
+export const roleActionPermissions = {
+  programme_manager: [
+    "contract.upload",
+    "contract.reviewOperational",
+    "contract.retry",
+    "project.manageOutreach",
+    "event.manageAttendance",
+    "report.generate",
+    "report.approve",
+  ],
+  membership_manager: ["project.manageOutreach"],
+  impact_officer: [
+    "contract.reviewImpact",
+    "asset.verify",
+    "report.generate",
+    "report.verify",
+    "finance.approve",
+  ],
+  platform_admin: ["*"],
+  events_manager: [
+    "event.manageAttendance",
+    "report.generate",
+    "project.manageOutreach",
+  ],
+};
+
 export function can(role, action, resource) {
   const grants = rolePermissions[role] ?? [];
   return (
@@ -53,4 +79,9 @@ export function can(role, action, resource) {
     grants.includes(`${action}:*`) ||
     grants.includes(`${action}:${resource}`)
   );
+}
+
+export function canAction(role, action) {
+  const grants = roleActionPermissions[role] ?? [];
+  return grants.includes("*") || grants.includes(action);
 }

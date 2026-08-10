@@ -27,7 +27,12 @@ export function RecordForm({
     event.preventDefault();
     const nextErrors = {};
     for (const field of fields) {
-      if (field.required && !String(values[field.key] ?? "").trim())
+      if (
+        field.required &&
+        (field.type === "checkbox"
+          ? values[field.key] !== true
+          : !String(values[field.key] ?? "").trim())
+      )
         nextErrors[field.key] = `${field.label} is required`;
       const numericValue = Number(values[field.key]);
       if (
@@ -50,7 +55,9 @@ export function RecordForm({
     const payload = Object.fromEntries(
       fields.map((field) => {
         let value = values[field.key];
-        if (field.type === "number") value = Number(value || 0);
+        if (field.type === "number")
+          value = String(value ?? "").trim() === "" ? "" : Number(value);
+        if (field.type === "checkbox") value = Boolean(value);
         return [field.key, value];
       }),
     );
@@ -78,7 +85,7 @@ export function RecordForm({
         {fields.map((field) => (
           <label
             key={field.key}
-            className={field.full ? "field field--full" : "field"}
+            className={`${field.full ? "field field--full" : "field"}${field.type === "checkbox" ? " field--checkbox" : ""}`}
           >
             <span>
               {field.label}
@@ -128,6 +135,7 @@ export function RecordForm({
             ) : field.type === "textarea" ? (
               <textarea
                 rows={5}
+                maxLength={field.maxLength}
                 value={values[field.key] ?? ""}
                 aria-invalid={Boolean(errors[field.key])}
                 aria-describedby={
@@ -144,12 +152,32 @@ export function RecordForm({
                   }))
                 }
               />
+            ) : field.type === "checkbox" ? (
+              <input
+                type="checkbox"
+                checked={Boolean(values[field.key])}
+                aria-invalid={Boolean(errors[field.key])}
+                aria-describedby={
+                  errors[field.key]
+                    ? `field-${field.key}-error`
+                    : field.help
+                      ? `field-${field.key}-help`
+                      : undefined
+                }
+                onChange={(event) =>
+                  setValues((current) => ({
+                    ...current,
+                    [field.key]: event.target.checked,
+                  }))
+                }
+              />
             ) : (
               <input
                 type={field.type || "text"}
                 value={values[field.key] ?? ""}
                 min={field.min}
                 max={field.max}
+                maxLength={field.maxLength}
                 aria-invalid={Boolean(errors[field.key])}
                 aria-describedby={
                   errors[field.key]

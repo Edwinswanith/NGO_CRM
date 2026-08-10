@@ -20,10 +20,13 @@ const columns = ["Due now", "In progress", "Waiting", "Upcoming", "Completed"];
 export function MyWorkPage({ currentUser, showToast }) {
   const [searchParams] = useSearchParams();
   const connectedProjectId = searchParams.get("projectId");
-  const { data, loading, error, reload } = useResource("tasks", {
+  const { data, loading, error, reload, setData } = useResource("tasks", {
     ownerId: currentUser?._id,
   });
   const [busy, setBusy] = useState(null);
+  const [draggedTaskId, setDraggedTaskId] = useState(null);
+  const [dropTarget, setDropTarget] = useState(null);
+  const [announcement, setAnnouncement] = useState("");
   const [view, setView] = useState("board");
   const [createOpen, setCreateOpen] = useState(searchParams.has("create"));
   const [saving, setSaving] = useState(false);
@@ -46,17 +49,49 @@ export function MyWorkPage({ currentUser, showToast }) {
       ),
     [data],
   );
-  const complete = async (task) => {
+  const moveTask = async (task, status) => {
+    if (!task || task.status === status || busy === task._id) return;
+    const previous = task;
     setBusy(task._id);
+    setData((current) =>
+      current.map((item) =>
+        item._id === task._id ? { ...item, status } : item,
+      ),
+    );
+    setAnnouncement(`${task.title} moved to ${status}`);
     try {
-      await resources.action("tasks", task._id, "complete");
-      showToast(`${task.title} completed`);
-      await reload();
+      const result = await resources.action("tasks", task._id, "move", {
+        status,
+      });
+      setData((current) =>
+        current.map((item) => (item._id === task._id ? result.data : item)),
+      );
+      showToast(
+        status === "Completed"
+          ? `${task.title} completed`
+          : `${task.title} moved to ${status}`,
+      );
     } catch (reason) {
+      setData((current) =>
+        current.map((item) => (item._id === task._id ? previous : item)),
+      );
+      setAnnouncement(
+        `${task.title} could not be moved and remains in ${previous.status}`,
+      );
       showToast(reason.message, "danger");
     } finally {
       setBusy(null);
     }
+  };
+  const complete = (task) => moveTask(task, "Completed");
+  const dropTask = (event, status) => {
+    event.preventDefault();
+    const taskId =
+      event.dataTransfer?.getData("text/plain") || draggedTaskId || "";
+    const task = data.find((item) => item._id === taskId);
+    setDraggedTaskId(null);
+    setDropTarget(null);
+    if (task) void moveTask(task, status);
   };
   const create = async (payload) => {
     setSaving(true);
@@ -113,16 +148,66 @@ export function MyWorkPage({ currentUser, showToast }) {
       {loading ? (
         <LoadingState rows={7} />
       ) : view === "board" ? (
-        <div className="work-board" role="tabpanel" aria-label="Task board">
+        <div
+          className="work-board"
+          role="tabpanel"
+          aria-label="Task board"
+          aria-describedby="task-board-instructions"
+        >
+          <p id="task-board-instructions" className="sr-only">
+            Drag a task card into another column, or use its Move to selector.
+          </p>
+          <span className="sr-only" aria-live="polite">
+            {announcement}
+          </span>
           {columns.map((column) => (
-            <section key={column} className="work-column">
+            <section
+              key={column}
+              role="region"
+              aria-label={`${column} task column`}
+              className={`work-column${dropTarget === column ? " work-column--drop-target" : ""}`}
+              onDragEnter={(event) => {
+                event.preventDefault();
+                setDropTarget(column);
+              }}
+              onDragOver={(event) => {
+                event.preventDefault();
+                if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+                setDropTarget(column);
+              }}
+              onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget))
+                  setDropTarget((current) =>
+                    current === column ? null : current,
+                  );
+              }}
+              onDrop={(event) => dropTask(event, column)}
+            >
               <header>
                 <span>{column}</span>
                 <b>{grouped[column]?.length || 0}</b>
               </header>
-              <div>
+              <div className="work-column__tasks">
                 {(grouped[column] || []).map((task) => (
-                  <article key={task._id} className="task-card">
+                  <article
+                    key={task._id}
+                    className={`task-card${draggedTaskId === task._id ? " task-card--dragging" : ""}`}
+                    role="article"
+                    aria-label={`${task.title}, ${task.status}`}
+                    draggable={busy !== task._id}
+                    onDragStart={(event) => {
+                      event.dataTransfer.effectAllowed = "move";
+                      event.dataTransfer.setData("text/plain", task._id);
+                      setDraggedTaskId(task._id);
+                      setAnnouncement(
+                        `${task.title} picked up from ${task.status}`,
+                      );
+                    }}
+                    onDragEnd={() => {
+                      setDraggedTaskId(null);
+                      setDropTarget(null);
+                    }}
+                  >
                     <div className="task-card__top">
                       <StatusBadge>{task.type}</StatusBadge>
                       <StatusBadge>{task.priority}</StatusBadge>
@@ -134,15 +219,35 @@ export function MyWorkPage({ currentUser, showToast }) {
                         <Clock size={15} />
                         {formatDate(task.dueDate, { year: false })}
                       </span>
-                      {task.status !== "Completed" && (
-                        <button
+                      <div className="task-card__actions">
+                        <select
+                          className="task-status-select"
+                          aria-label={`Move ${task.title} to`}
+                          value={task.status}
                           disabled={busy === task._id}
-                          onClick={() => complete(task)}
+                          onChange={(event) =>
+                            moveTask(task, event.target.value)
+                          }
                         >
-                          <CheckCircle size={18} />
-                          <span className="sr-only">Complete {task.title}</span>
-                        </button>
-                      )}
+                          {columns.map((status) => (
+                            <option key={status} value={status}>
+                              {status}
+                            </option>
+                          ))}
+                        </select>
+                        {task.status !== "Completed" && (
+                          <button
+                            type="button"
+                            disabled={busy === task._id}
+                            onClick={() => complete(task)}
+                          >
+                            <CheckCircle size={18} />
+                            <span className="sr-only">
+                              Complete {task.title}
+                            </span>
+                          </button>
+                        )}
+                      </div>
                     </footer>
                   </article>
                 ))}

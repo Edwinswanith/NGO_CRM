@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   ArrowRight,
+  CaretDown,
   Check,
   CheckCircle,
   Clock,
@@ -19,7 +20,7 @@ export function StatusBadge({ children, tone }) {
     tone ||
     (/on track|active|approved|verified|completed|healthy|scheduled/i.test(text)
       ? "positive"
-      : /blocked|overdue|failed|at risk|rejected|missing/i.test(text)
+      : /blocked|blocker|overdue|failed|at risk|rejected|missing/i.test(text)
         ? "danger"
         : /watch|pending|review|contributing|draft|due/i.test(text)
           ? "warning"
@@ -127,19 +128,53 @@ export function SectionCard({
   action,
   children,
   className = "",
+  collapsible = false,
+  defaultCollapsed = false,
 }) {
+  const [collapsed, setCollapsed] = useState(
+    Boolean(collapsible && defaultCollapsed),
+  );
+  const bodyId = useId();
   return (
-    <section className={`section-card ${className}`}>
+    <section
+      className={`section-card ${collapsed ? "section-card--collapsed" : ""} ${className}`}
+    >
       {(title || action) && (
         <header className="section-card__header">
-          <div>
-            {title && <h2>{title}</h2>}
-            {subtitle && <p>{subtitle}</p>}
-          </div>
-          {action}
+          {collapsible ? (
+            <button
+              type="button"
+              className="section-card__toggle"
+              aria-expanded={!collapsed}
+              aria-controls={bodyId}
+              onClick={() => setCollapsed((value) => !value)}
+            >
+              <span>
+                {title && <h2>{title}</h2>}
+                {subtitle && <p>{subtitle}</p>}
+              </span>
+              <CaretDown
+                size={18}
+                className="section-card__caret"
+                aria-hidden="true"
+              />
+            </button>
+          ) : (
+            <div>
+              {title && <h2>{title}</h2>}
+              {subtitle && <p>{subtitle}</p>}
+            </div>
+          )}
+          {action && (
+            <div onClick={(event) => event.stopPropagation()}>{action}</div>
+          )}
         </header>
       )}
-      <div className="section-card__body">{children}</div>
+      {!collapsed && (
+        <div id={bodyId} className="section-card__body">
+          {children}
+        </div>
+      )}
     </section>
   );
 }

@@ -4,16 +4,21 @@
 
 ```mermaid
 flowchart LR
-  U["Five staff personas"] --> R["React 19 application"]
-  R -->|"JSON plus actor header"| E["Express API"]
+  U["Entra-authenticated staff"] --> R["React 19 application"]
+  R -->|"Bearer token and strict JSON actions"| E["Express API"]
   E --> P["Role permission checks"]
   P --> V["Zod validation"]
   V --> M["MongoDB Atlas"]
+  E --> B["Private Vercel Blob"]
+  E --> W["Durable contract workflow"]
+  W --> S["Hashed source-unit manifest"]
+  S --> G["Pinned Gemini specialists"]
+  G --> X["Deterministic reconciliation and citation checks"]
   E --> A["Append-only audit events"]
   A --> M
 ```
 
-The Vite React client and Express API share one runtime and origin. The client sends the selected persona in `x-user-id`; the server resolves that user from MongoDB and remains the authority for every read and write permission.
+The Vite React client and Express API share one runtime and origin. Production uses Microsoft Entra Authorization Code with PKCE; the API validates the bearer token issuer, audience and signature, maps the immutable `oid` to a MongoDB user, and remains the authority for every permission. The `x-user-id` persona header exists only in explicitly enabled, non-production demo mode.
 
 ## Frontend
 
@@ -31,6 +36,10 @@ Wide operational tables and the five-stage task board use contained horizontal s
 - `server/index.mjs` starts the service and establishes the database connection.
 - `server/app.mjs` configures Express and safe error responses.
 - `server/api.mjs` provides health, persona, dashboard, search, generic resource and workflow-action endpoints.
+- `server/auth.mjs` validates Entra access tokens and disables demo personas in Production.
+- `server/assets.mjs` controls private direct uploads, malware clearance, evidence verification and signed downloads.
+- `server/contract-router.mjs`, `server/delivery-router.mjs` and `server/report-intelligence-router.mjs` own strict contract, Gantt/event, workbook and report commands.
+- `server/contract-source-manifest.mjs` accounts for each PDF page, DOCX paragraph/table and XLSX range while suppressing duplicate DOCX table text from LLM prompts; `server/gemini-specialist-agents.mjs` runs bounded batches across five concurrent narrow extractors; `server/contract-agent-pipeline.mjs` adds deterministic project dates, reconciles CRM identities, verifies citations and creates human questions.
 - `server/validation.mjs` applies resource-specific Zod validation.
 - `server/catalog.mjs` defines resources and the role-permission matrix.
 - `server/seed.mjs` creates indexes and a realistic connected baseline dataset.
@@ -44,6 +53,9 @@ Records use stable string IDs to keep cross-collection references readable in th
 - Reports with section blockers return `409` and cannot be approved.
 - Approved reports increment their version and record the named approver.
 - AI-assisted material remains reviewable; the product never silently marks it official.
+- Contract extraction cannot materialise records until two current-version approvals from distinct named actors are recorded.
+- Event photographs are excluded from reports unless verified, publication-consented and explicitly selected before the immutable snapshot.
+- Dynamic and Medilink/UKSPF workbooks are generated from normalized CRM records and rejected when reconciliation or formula inspection fails.
 - Read-only audit events cannot be edited through generic endpoints.
 
 ## Deployment boundary

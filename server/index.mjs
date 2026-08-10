@@ -4,6 +4,8 @@ import express from "express";
 import { connectDatabase, closeDatabase } from "./db.mjs";
 import { createApplication } from "./app.mjs";
 import { seedDatabase } from "./seed.mjs";
+import { validateProductionEnvironment } from "./environment.mjs";
+import { ensureOutreachIndexes } from "./outreach-indexes.mjs";
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(dirname, "..");
@@ -16,9 +18,16 @@ const port = Number(valueAfter("--port", process.env.PORT || 4173));
 const host = valueAfter("--host", "0.0.0.0");
 const production = process.env.NODE_ENV === "production";
 
+validateProductionEnvironment();
+
 const db = await connectDatabase();
-if ((await db.collection("users").countDocuments()) === 0)
+await ensureOutreachIndexes(db);
+if (!production && (await db.collection("users").countDocuments()) === 0)
   await seedDatabase(db);
+if (production && (await db.collection("users").countDocuments()) === 0)
+  throw new Error(
+    "The production database is not provisioned; run an approved migration before launch",
+  );
 
 const app = createApplication(db);
 

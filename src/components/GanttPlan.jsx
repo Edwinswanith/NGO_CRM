@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  CaretLeft,
+  CaretRight,
   CalendarDots,
   Diamond,
   FileText,
@@ -13,7 +15,9 @@ import { Button, EmptyState, StatusBadge } from "./ui.jsx";
 import { formatDate } from "../lib/format.js";
 import {
   DEMO_TODAY,
+  addDays,
   buildTimelineTicks,
+  daysBetween,
   getPlanStats,
   getTimelineWindow,
   isoDate,
@@ -56,14 +60,22 @@ export function GanttPlan({
   busy,
   addRequest,
   onSave,
+  onPreviewReschedule,
   onCreateReport,
 }) {
   const [view, setView] = useState("timeline");
+  const [zoom, setZoom] = useState("month");
+  const [windowAnchor, setWindowAnchor] = useState(null);
   const [ownerFilter, setOwnerFilter] = useState("all");
   const [editingItem, setEditingItem] = useState(null);
   const [formOpen, setFormOpen] = useState(false);
   const items = project.planItems || [];
-  const window = getTimelineWindow(project);
+  const baseWindow = getTimelineWindow(project);
+  const windowDays = zoom === "quarter" ? 90 : 35;
+  const window = {
+    start: windowAnchor || baseWindow.start,
+    end: addDays(windowAnchor || baseWindow.start, windowDays),
+  };
   const ticks = buildTimelineTicks(window.start, window.end);
   const stats = getPlanStats(items);
   const itemById = Object.fromEntries(items.map((item) => [item.id, item]));
@@ -82,10 +94,26 @@ export function GanttPlan({
       items.filter((item) => {
         if (view === "workstreams" && item.kind !== "Workstream") return false;
         if (view === "milestones" && item.kind !== "Milestone") return false;
-        return ownerFilter === "all" || item.ownerId === ownerFilter;
+        if (ownerFilter !== "all" && item.ownerId !== ownerFilter) return false;
+        return !(
+          daysBetween(item.endDate || item.startDate, window.start) > 0 ||
+          daysBetween(window.end, item.startDate) > 0
+        );
       }),
-    [items, ownerFilter, view],
+    [items, ownerFilter, view, window.end, window.start],
   );
+  const baselineById = new Map(
+    (project.planBaseline?.items || []).map((item) => [item._id, item]),
+  );
+  const varianceById = new Map(
+    items.map((item) => [
+      item.id,
+      baselineById.has(item.id)
+        ? daysBetween(baselineById.get(item.id).endDate, item.endDate)
+        : 0,
+    ]),
+  );
+  const largestDelay = Math.max(0, ...varianceById.values());
   const workstreamOptions = [
     ...new Set([
       ...(project.workstreams || []).map((item) => item.name),
@@ -106,8 +134,12 @@ export function GanttPlan({
     if (addRequest) openForm();
   }, [addRequest]);
 
+  useEffect(() => {
+    setWindowAnchor(null);
+  }, [project._id]);
+
   const save = async (values) => {
-    await onSave({
+    const payload = {
       ...(editingItem?.id ? { id: editingItem.id } : {}),
       name: values.name,
       kind: values.kind,
@@ -119,7 +151,21 @@ export function GanttPlan({
       progress: Number(values.progress),
       dependencyIds: values.dependencyIds || [],
       reportable: true,
-    });
+      weight: editingItem?.weight || 1,
+      obligationId: editingItem?.obligationId || null,
+      linkedRecordType: editingItem?.linkedRecordType || null,
+      linkedRecordId: editingItem?.linkedRecordId || null,
+      dateBasis: editingItem?.dateBasis || "USER_SET",
+      ...(editingItem?.id
+        ? { expectedVersion: Number(editingItem.version || 0) }
+        : {}),
+    };
+    const moved =
+      editingItem?.id &&
+      (isoDate(editingItem.startDate) !== isoDate(payload.startDate) ||
+        isoDate(editingItem.endDate) !== isoDate(payload.endDate));
+    if (moved && onPreviewReschedule) await onPreviewReschedule(payload);
+    else await onSave(payload);
     setFormOpen(false);
     setEditingItem(null);
   };
@@ -158,12 +204,55 @@ export function GanttPlan({
             ))}
           </select>
         </label>
-        <div className="gantt-toolbar__dates">
+        <div
+          className="gantt-zoom-switcher"
+          role="group"
+          aria-label="Timeline zoom"
+        >
+          <button
+            type="button"
+            className={zoom === "month" ? "is-active" : ""}
+            aria-pressed={zoom === "month"}
+            onClick={() => setZoom("month")}
+          >
+            Monthly
+          </button>
+          <button
+            type="button"
+            className={zoom === "quarter" ? "is-active" : ""}
+            aria-pressed={zoom === "quarter"}
+            onClick={() => setZoom("quarter")}
+          >
+            Quarterly
+          </button>
+        </div>
+        <div className="gantt-toolbar__dates gantt-period-navigation">
+          <button
+            type="button"
+            aria-label={`Show previous ${zoom}`}
+            onClick={() => setWindowAnchor(addDays(window.start, -windowDays))}
+          >
+            <CaretLeft size={15} />
+          </button>
           <CalendarDots size={17} />
           <span>
             {formatDate(window.start, { year: false })} –{" "}
             {formatDate(window.end)}
           </span>
+          <button
+            type="button"
+            aria-label={`Show next ${zoom}`}
+            onClick={() => setWindowAnchor(addDays(window.start, windowDays))}
+          >
+            <CaretRight size={15} />
+          </button>
+          <button
+            type="button"
+            className="gantt-period-navigation__today"
+            onClick={() => setWindowAnchor(DEMO_TODAY)}
+          >
+            Today
+          </button>
         </div>
         <Button
           icon={Plus}
@@ -246,7 +335,10 @@ export function GanttPlan({
                   .map((dependencyId) => itemById[dependencyId]?.name)
                   .filter(Boolean);
                 return (
-                  <div className="gantt-row" key={item.id}>
+                  <div
+                    className={`gantt-row ${project.criticalPathIds?.includes(item.id) ? "gantt-row--critical" : ""}`}
+                    key={item.id}
+                  >
                     <div className="gantt-row__label">
                       <Icon size={17} />
                       <div>
@@ -254,11 +346,20 @@ export function GanttPlan({
                         <small>
                           {item.kind} ·{" "}
                           {userById[item.ownerId]?.name || item.ownerId}
+                          {project.criticalPathIds?.includes(item.id)
+                            ? " · Critical path"
+                            : ""}
                         </small>
                         {dependencyNames.length > 0 && (
                           <small className="gantt-dependency-label">
                             <GitBranch size={12} /> Depends on{" "}
                             {dependencyNames.join(", ")}
+                          </small>
+                        )}
+                        {varianceById.get(item.id) !== 0 && (
+                          <small className="gantt-variance-label">
+                            {varianceById.get(item.id) > 0 ? "+" : ""}
+                            {varianceById.get(item.id)} days vs baseline
                           </small>
                         )}
                       </div>
@@ -355,7 +456,7 @@ export function GanttPlan({
             <GitBranch size={16} />
             <span>
               {project.planBaseline
-                ? `Baseline v${project.planBaseline.version} · ${formatDate(project.planBaseline.createdAt)}`
+                ? `Baseline v${project.planBaseline.version} · ${formatDate(project.planBaseline.createdAt)}${largestDelay ? ` · largest delay +${largestDelay} days` : " · no schedule delay"}`
                 : "No baseline recorded"}
             </span>
           </div>

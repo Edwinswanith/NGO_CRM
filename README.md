@@ -6,7 +6,7 @@ The product is designed for controlled client review. It includes realistic demo
 
 ## Product scope
 
-The application has 16 routed views across 12 navigation modules:
+The application has 12 primary navigation modules plus secured contract-import, event-detail, project-workbook and report-review workspaces:
 
 | Module             | What the client can review                                                                  |
 | ------------------ | ------------------------------------------------------------------------------------------- |
@@ -26,13 +26,19 @@ The application has 16 routed views across 12 navigation modules:
 Implemented capabilities include:
 
 - connected project-delivery and membership workflows;
-- MongoDB persistence across 16 collections;
+- normalized MongoDB persistence with dedicated contract, plan, event, asset, workbook, report, outbox and audit collections;
 - create, update and soft-archive transactions with audit history;
 - role-aware UI controls and server-side permission enforcement;
 - task completion, evidence verification, membership renewal, report approval, campaign approval and automation recovery actions;
 - global search, filters, responsive navigation, empty/loading/error states and accessible field validation;
 - light visual language with white and cool-grey surfaces, navy content and pale-teal active navigation;
 - Vite/React frontend, Express API and Vercel-ready routing.
+- private contract-package ingestion with loss-accounted source units, five Gemini specialists, deterministic citation checks and two-person approval;
+- collection-based Gantt planning with immutable baselines, critical path and explicit downstream rescheduling;
+- event commitments, aggregate attendance, restricted participant mode and evidence-gated completion;
+- live CRM workbook projections plus validated dynamic and Medilink/UKSPF XLSX exports;
+- immutable evidence-backed report snapshots, source-linked claims, fact verification and controlled PDF/DOCX exports;
+- optional Microsoft Entra ID authentication and private Vercel Blob assets, both required before production enablement.
 
 ## Demonstration data
 
@@ -60,13 +66,13 @@ Coverage is enforced by `server/demo-data-contract.mjs`. It checks all core and 
 
 Use the persona selector at the bottom of the navigation to change role context.
 
-| Persona        | Role                              | Recommended review journey                                                         |
-| -------------- | --------------------------------- | ---------------------------------------------------------------------------------- |
-| Maya Patel     | Programme & Project Manager       | Open Diagnostic adoption plan, review connected work and save a weekly update      |
-| Eleanor Clarke | Membership & Relationship Manager | Open a membership, inspect engagement and confirm a renewal without losing history |
-| Hannah Lewis   | Impact & Reporting Officer        | Review evidence provenance, verify an eligible record and inspect report blockers  |
-| Sam Reed       | Operations & Data Administrator   | Add a taxonomy term, recover an automation and confirm the audit entries           |
-| Aisha Hussain  | Events & Communications Manager   | Create an event, review consent controls and approve a campaign                    |
+| Persona        | Role                              | Recommended review journey                                                                        |
+| -------------- | --------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Maya Patel     | Programme & Project Manager       | Upload a contract package, resolve operational blockers, approve it and review the generated plan |
+| Eleanor Clarke | Membership & Relationship Manager | Open a membership, inspect engagement and confirm a renewal without losing history                |
+| Hannah Lewis   | Impact & Reporting Officer        | Review contract coverage, verify evidence and complete report fact review                         |
+| Sam Reed       | Operations & Data Administrator   | Inspect agent runs, resolve a dead letter and confirm override audit provenance                   |
+| Aisha Hussain  | Events & Communications Manager   | Schedule a committed event, record attendance, upload evidence and complete it                    |
 
 The role switcher is a prototype review mechanism, not production authentication. See [Deployment and security](docs/deployment.md) before sharing a hosted URL.
 
@@ -110,23 +116,29 @@ The default local URL is `http://127.0.0.1:4173`. The API health endpoint is `ht
 
 ## Commands
 
-| Command                    | Purpose                                                                     |
-| -------------------------- | --------------------------------------------------------------------------- |
-| `npm run dev`              | Start the Vite frontend and Express API locally                             |
-| `npm run seed`             | Restore the versioned MongoDB client-test baseline                          |
-| `npm run test:demo-data`   | Validate all demo fields and relationships in the fixture and live database |
-| `npm run test`             | Run component, permission and formatting tests                              |
-| `npm run test:integration` | Run real MongoDB API and workflow tests                                     |
-| `npm run build`            | Create the production client and Sites handoff package                      |
-| `npm run test:sites`       | Verify the Sites worker/package contract                                    |
-| `npm run test:vercel`      | Verify Vercel build and routing configuration                               |
-| `npm run test:all`         | Run the complete release gate in sequence                                   |
-| `npm run cleanup:qa`       | Remove named QA transactions and restore the baseline seed                  |
+| Command                     | Purpose                                                                     |
+| --------------------------- | --------------------------------------------------------------------------- |
+| `npm run dev`               | Start the Vite frontend and Express API locally                             |
+| `npm run seed`              | Restore the versioned MongoDB client-test baseline                          |
+| `npm run test:demo-data`    | Validate all demo fields and relationships in the fixture and live database |
+| `npm run test`              | Run component, permission and formatting tests                              |
+| `npm run test:integration`  | Run real MongoDB API and workflow tests                                     |
+| `npm run build`             | Create the production client and Sites handoff package                      |
+| `npm run build:workflows`   | Validate and build durable Workflow SDK handlers                            |
+| `npm run migrate:gantt`     | Idempotently backfill embedded plan items and baselines into collections    |
+| `npm run retention:dry-run` | Preview contract-source and generated-export retention candidates           |
+| `npm run retention:apply`   | Apply the reviewed asset-retention candidates                               |
+| `npm run test:sites`        | Verify the Sites worker/package contract                                    |
+| `npm run test:vercel`       | Verify Vercel build and routing configuration                               |
+| `npm run test:security`     | Audit production dependencies for published vulnerabilities                 |
+| `npm run test:all`          | Run the complete release gate in sequence                                   |
+| `npm run cleanup:qa`        | Remove named QA transactions and restore the baseline seed                  |
 
 Run the full gate before a client handoff or deployment:
 
 ```bash
 npm run test:all
+npm run test:security
 npm run cleanup:qa
 ```
 
@@ -145,7 +157,9 @@ npm run cleanup:qa
 | `DELETE /api/:resource/:id`               | Soft archive                    |
 | `POST /api/:resource/:id/actions/:action` | Controlled workflow transition  |
 
-Requests use `x-user-id` during prototype review. The API resolves the corresponding persona and enforces its permissions independently of disabled UI controls.
+In non-production demo mode only, requests use `x-user-id` to exercise the five test personas. That header is rejected whenever Entra is enabled and cannot be enabled in Production. The API resolves the corresponding development user and enforces permissions independently of disabled UI controls.
+
+When `ENABLE_ENTRA_AUTH=true`, every protected request instead requires an Entra access token. Production rejects development persona headers. Contract, asset, Gantt/event, workbook and evidence-backed report actions use dedicated strict endpoints; see [Contract intelligence](docs/contract-intelligence.md) for the full API and control model.
 
 ## Vercel deployment
 
@@ -153,12 +167,12 @@ The repository is deployable from its root with the included `vercel.json` and `
 
 1. Import this GitHub repository in Vercel.
 2. Keep the framework preset as Vite.
-3. Add `MONGODB_URI` in Vercel Project Settings for Preview and Production.
+3. Configure the variables in `.env.example` separately for Preview and Production. Entra is mandatory in Production; contract intelligence additionally requires private Blob, paid Gemini processing and malware scanning.
 4. Allow the Vercel runtime to reach MongoDB Atlas.
 5. Enable Vercel Deployment Protection for client review.
 6. Verify `/api/health`, direct route refreshes and one controlled persistence transaction.
 
-Do not expose the writable prototype as an unrestricted public production service until real authentication, session handling and production security controls are added.
+Deploy and migrate with `ENABLE_CONTRACT_AGENT=false`. Publish and verify the Workflow SDK handlers, complete the labelled evaluation corpus, then enable the feature in Preview only. Production startup fails closed if Entra is not configured or if contract intelligence is enabled without private Blob, paid Gemini, malware scanning and durable Workflow configuration.
 
 ## Repository and secret safety
 
@@ -168,7 +182,7 @@ Before any production launch:
 
 - rotate credentials used during development;
 - use separate least-privilege database users for preview and production;
-- replace the persona switcher with real authentication and server-issued sessions;
+- provision the Entra registration, enable token verification and confirm the development persona selector is unavailable;
 - review retention, consent, data protection and audit requirements with the client;
 - back up the database and define recovery ownership.
 
@@ -179,5 +193,6 @@ Before any production launch:
 - [Testing and five-persona validation](docs/testing.md)
 - [GitHub, Vercel and security](docs/deployment.md)
 - [Visual and UX review](design-qa.md)
+- [Contract intelligence, Gantt, events, workbook and report controls](docs/contract-intelligence.md)
 
 Secrets are excluded from source files, fixtures, tests, screenshots and documentation.

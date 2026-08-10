@@ -83,18 +83,31 @@ export function ProjectsPage({ currentUser, showToast }) {
         title="Projects portfolio"
         description="Internal and programme-delivery work in one controlled portfolio."
         action={
-          <Button
-            icon={Plus}
-            onClick={() => setCreateOpen(true)}
-            disabled={!canWrite(currentUser, "projects")}
-            title={
-              !canWrite(currentUser, "projects")
-                ? "Your role can view project delivery but cannot create projects."
-                : undefined
-            }
-          >
-            Create project
-          </Button>
+          <div className="action-row">
+            {["programme_manager", "impact_officer", "platform_admin"].includes(
+              currentUser?.role,
+            ) && (
+              <Button
+                variant="secondary"
+                icon={CalendarDots}
+                onClick={() => navigate("/contract-imports")}
+              >
+                Contract imports
+              </Button>
+            )}
+            <Button
+              icon={Plus}
+              onClick={() => setCreateOpen(true)}
+              disabled={!canWrite(currentUser, "projects")}
+              title={
+                !canWrite(currentUser, "projects")
+                  ? "Your role can view project delivery but cannot create projects."
+                  : undefined
+              }
+            >
+              Create project
+            </Button>
+          </div>
         }
       />
       <div className="metric-grid">
