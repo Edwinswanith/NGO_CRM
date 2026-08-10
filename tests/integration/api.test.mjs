@@ -48,6 +48,46 @@ describe("connected MongoDB API", { concurrency: false }, () => {
     );
   });
 
+  test("serves seeded personas only when temporary production demo mode is explicit", async () => {
+    const keys = [
+      "NODE_ENV",
+      "ENABLE_ENTRA_AUTH",
+      "ENABLE_DEMO_PERSONAS",
+      "ENABLE_PRODUCTION_DEMO",
+    ];
+    const previous = Object.fromEntries(
+      keys.map((key) => [key, process.env[key]]),
+    );
+    try {
+      Object.assign(process.env, {
+        NODE_ENV: "production",
+        ENABLE_ENTRA_AUTH: "false",
+        ENABLE_DEMO_PERSONAS: "true",
+        ENABLE_PRODUCTION_DEMO: "true",
+      });
+
+      const personas = await request(app)
+        .get("/api/session/personas")
+        .expect(200);
+      assert.ok(personas.body.data.some((user) => user._id === "usr-maya"));
+
+      const dashboard = await request(app)
+        .get("/api/dashboard")
+        .set(as("usr-maya"))
+        .expect(200);
+      assert.ok(dashboard.body.data.metrics.activeProjects >= 1);
+
+      process.env.ENABLE_PRODUCTION_DEMO = "false";
+      await request(app).get("/api/session/personas").expect(404);
+      await request(app).get("/api/dashboard").set(as("usr-maya")).expect(503);
+    } finally {
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    }
+  });
+
   test("creates, updates and archives an organisation with audit history", async () => {
     const created = await request(app)
       .post("/api/organisations")

@@ -174,6 +174,8 @@ The repository is deployable from its root with the included `vercel.json` and `
 
 Deploy and migrate with `ENABLE_CONTRACT_AGENT=false`. Publish and verify the Workflow SDK handlers, complete the labelled evaluation corpus, then enable the feature in Preview only. Production startup fails closed if Entra is not configured or if contract intelligence is enabled without private Blob, paid Gemini, malware scanning and durable Workflow configuration.
 
+For a temporary shared prototype while Entra registration is pending, set `ENABLE_PRODUCTION_DEMO=true`, `ENABLE_DEMO_PERSONAS=true`, `ENABLE_ENTRA_AUTH=false` and `CONTRACT_PROCESSOR=disabled`. This explicit exception exposes the seeded persona switch and must not be used with live contract processing or retained client data. Remove it as soon as Entra is provisioned.
+
 ## Repository and secret safety
 
 This application directory is the repository root. Parent design/research folders, generated builds, local QA screenshots, dependencies, `.vercel` state and environment files are intentionally excluded.

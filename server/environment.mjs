@@ -1,7 +1,4 @@
-import {
-  contractAssetStore,
-  contractProcessor,
-} from "./contract-runtime.mjs";
+import { contractAssetStore, contractProcessor } from "./contract-runtime.mjs";
 
 function requireVariables(names) {
   const missing = names.filter((name) => !process.env[name]);
@@ -21,13 +18,25 @@ export function validateProductionEnvironment() {
   if (processor === "fixture")
     throw new Error("The fixture contract processor cannot run in production");
   requireVariables(["MONGODB_URI"]);
-  if (process.env.ENABLE_ENTRA_AUTH !== "true")
-    throw new Error(
-      "Microsoft Entra authentication must be enabled in production",
-    );
-  if (process.env.ENABLE_DEMO_PERSONAS === "true")
-    throw new Error("Development personas must be disabled in production");
-  if (process.env.ENABLE_ENTRA_AUTH === "true") {
+  const productionDemo = process.env.ENABLE_PRODUCTION_DEMO === "true";
+  if (productionDemo) {
+    if (process.env.ENABLE_ENTRA_AUTH === "true")
+      throw new Error(
+        "Production demo mode and Microsoft Entra authentication are mutually exclusive",
+      );
+    if (process.env.ENABLE_DEMO_PERSONAS !== "true")
+      throw new Error("Production demo mode requires the demo personas switch");
+    if (processor !== "disabled")
+      throw new Error(
+        "Contract intelligence must remain disabled in production demo mode",
+      );
+  } else {
+    if (process.env.ENABLE_ENTRA_AUTH !== "true")
+      throw new Error(
+        "Microsoft Entra authentication must be enabled in production",
+      );
+    if (process.env.ENABLE_DEMO_PERSONAS === "true")
+      throw new Error("Development personas must be disabled in production");
     requireVariables([
       "ENTRA_TENANT_ID",
       "ENTRA_API_AUDIENCE",

@@ -15,11 +15,20 @@ export function entraEnabled() {
   return process.env.ENABLE_ENTRA_AUTH === "true";
 }
 
+export function productionDemoEnabled() {
+  return (
+    process.env.NODE_ENV === "production" &&
+    process.env.ENABLE_PRODUCTION_DEMO === "true" &&
+    process.env.ENABLE_DEMO_PERSONAS === "true" &&
+    !entraEnabled()
+  );
+}
+
 export function demoPersonasEnabled() {
   return (
-    process.env.NODE_ENV !== "production" &&
     !entraEnabled() &&
-    process.env.ENABLE_DEMO_PERSONAS !== "false"
+    process.env.ENABLE_DEMO_PERSONAS !== "false" &&
+    (process.env.NODE_ENV !== "production" || productionDemoEnabled())
   );
 }
 
