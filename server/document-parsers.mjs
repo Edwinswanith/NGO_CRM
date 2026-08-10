@@ -3,8 +3,19 @@ import { get } from "@vercel/blob";
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import mammoth from "mammoth";
-import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 import { isLocalAsset, readLocalAsset } from "./local-store.mjs";
+
+let pdfJsRuntime;
+
+function loadPdfJs() {
+  pdfJsRuntime ||= import("@napi-rs/canvas").then((canvas) => {
+    globalThis.DOMMatrix ??= canvas.DOMMatrix;
+    globalThis.ImageData ??= canvas.ImageData;
+    globalThis.Path2D ??= canvas.Path2D;
+    return import("pdfjs-dist/legacy/build/pdf.mjs");
+  });
+  return pdfJsRuntime;
+}
 
 async function streamToBuffer(stream, limit = 50 * 1024 * 1024) {
   const reader = stream.getReader();
@@ -41,16 +52,13 @@ export async function downloadAssetBuffer(asset) {
 }
 
 async function parsePdf(asset, buffer) {
+  const pdfjsLib = await loadPdfJs();
   const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) })
     .promise;
   const pages = [];
   let truncatedPageTextCount = 0;
   const parsedPageCount = Math.min(pdf.numPages, 500);
-  for (
-    let pageNumber = 1;
-    pageNumber <= parsedPageCount;
-    pageNumber += 1
-  ) {
+  for (let pageNumber = 1; pageNumber <= parsedPageCount; pageNumber += 1) {
     const page = await pdf.getPage(pageNumber);
     const content = await page.getTextContent();
     const extractedText = content.items
@@ -74,7 +82,8 @@ async function parsePdf(asset, buffer) {
     pages,
     buffer,
     sourceAccounting: {
-      complete: parsedPageCount === pdf.numPages && truncatedPageTextCount === 0,
+      complete:
+        parsedPageCount === pdf.numPages && truncatedPageTextCount === 0,
       sourcePageCount: pdf.numPages,
       parsedPageCount,
       omittedPageCount: pdf.numPages - parsedPageCount,
@@ -203,11 +212,13 @@ async function parseXlsx(asset, buffer) {
     mimeType: asset.mimeType,
     sheets,
     sourceAccounting: {
-      complete:
-        workbook.worksheets.length <= 30 && truncatedSheetCount === 0,
+      complete: workbook.worksheets.length <= 30 && truncatedSheetCount === 0,
       sourceSheetCount: workbook.worksheets.length,
       parsedSheetCount: sheets.length,
-      omittedSheetCount: Math.max(0, workbook.worksheets.length - sheets.length),
+      omittedSheetCount: Math.max(
+        0,
+        workbook.worksheets.length - sheets.length,
+      ),
       truncatedSheetCount,
     },
   };
