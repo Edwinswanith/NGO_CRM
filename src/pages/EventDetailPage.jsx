@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { put } from "@vercel/blob/client";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -15,7 +14,12 @@ import {
   UserPlus,
   UsersThree,
 } from "@phosphor-icons/react";
-import { api, openPrivateAsset, resources } from "../lib/api.js";
+import {
+  api,
+  openPrivateAsset,
+  resources,
+  uploadIssuedAsset,
+} from "../lib/api.js";
 import { formatDate } from "../lib/format.js";
 import { RecordForm } from "../components/RecordForm.jsx";
 import {
@@ -66,13 +70,10 @@ async function uploadEventAsset(file, eventId, purpose) {
       confidentiality: "RESTRICTED",
     },
   });
-  const uploaded = await put(issued.data.pathname, file, {
-    access: "private",
-    token: issued.data.token,
-  });
+  const uploadedPathname = await uploadIssuedAsset(file, issued.data);
   const completed = await api("/assets/upload-complete", {
     method: "POST",
-    body: { ticketId: issued.data.ticketId, pathname: uploaded.pathname },
+    body: { ticketId: issued.data.ticketId, pathname: uploadedPathname },
   });
   if (completed.data.quarantineStatus !== "CLEAN") {
     throw new Error(

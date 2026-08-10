@@ -18,6 +18,13 @@ export function validateProductionEnvironment() {
   if (processor === "fixture")
     throw new Error("The fixture contract processor cannot run in production");
   requireVariables(["MONGODB_URI"]);
+  if (assetStore === "r2")
+    requireVariables([
+      "R2_ENDPOINT",
+      "R2_BUCKET",
+      "R2_ACCESS_KEY_ID",
+      "R2_SECRET_ACCESS_KEY",
+    ]);
   const productionDemo = process.env.ENABLE_PRODUCTION_DEMO === "true";
   if (productionDemo) {
     if (process.env.ENABLE_ENTRA_AUTH === "true")

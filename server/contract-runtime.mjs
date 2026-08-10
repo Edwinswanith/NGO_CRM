@@ -1,4 +1,4 @@
-const assetStores = new Set(["local", "blob"]);
+const assetStores = new Set(["local", "blob", "r2"]);
 const processors = new Set(["disabled", "fixture", "gemini"]);
 
 export function contractAssetStore() {

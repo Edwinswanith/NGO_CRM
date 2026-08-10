@@ -1,3 +1,5 @@
+import { put } from "@vercel/blob/client";
+
 const selectedUserKey = "connected-growth-selected-user";
 let accessTokenProvider = null;
 
@@ -85,6 +87,26 @@ export async function uploadLocalAsset(
     throw error;
   }
   return payload;
+}
+
+export async function uploadIssuedAsset(file, issued) {
+  if (issued.storageProvider === "r2") {
+    const response = await fetch(issued.uploadUrl, {
+      method: "PUT",
+      headers: { "content-type": file.type },
+      body: file,
+    });
+    if (!response.ok)
+      throw new Error(
+        "The file could not be uploaded to private Cloudflare storage",
+      );
+    return issued.pathname;
+  }
+  const uploaded = await put(issued.pathname, file, {
+    access: "private",
+    token: issued.token,
+  });
+  return uploaded.pathname;
 }
 
 export async function downloadReportPdf(id, filename = "report.pdf") {

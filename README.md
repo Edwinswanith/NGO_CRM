@@ -167,12 +167,12 @@ The repository is deployable from its root with the included `vercel.json` and `
 
 1. Import this GitHub repository in Vercel.
 2. Keep the framework preset as Vite.
-3. Configure the variables in `.env.example` separately for Preview and Production. Entra is mandatory in Production; contract intelligence additionally requires private Blob, paid Gemini processing and malware scanning.
+3. Configure the variables in `.env.example` separately for Preview and Production. Entra is mandatory in Production; contract intelligence additionally requires private R2 or Blob storage, paid Gemini processing and malware scanning. For R2 direct uploads, merge the CORS rule documented in [Contract intelligence](docs/contract-intelligence.md) into the bucket.
 4. Allow the Vercel runtime to reach MongoDB Atlas.
 5. Enable Vercel Deployment Protection for client review.
 6. Verify `/api/health`, direct route refreshes and one controlled persistence transaction.
 
-Deploy and migrate with `ENABLE_CONTRACT_AGENT=false`. Publish and verify the Workflow SDK handlers, complete the labelled evaluation corpus, then enable the feature in Preview only. Production startup fails closed if Entra is not configured or if contract intelligence is enabled without private Blob, paid Gemini, malware scanning and durable Workflow configuration.
+Deploy and migrate with `ENABLE_CONTRACT_AGENT=false`. Publish and verify the Workflow SDK handlers, complete the labelled evaluation corpus, then enable the feature in Preview only. Production startup fails closed if Entra is not configured or if contract intelligence is enabled without private asset storage, paid Gemini, malware scanning and durable Workflow configuration.
 
 For a temporary shared prototype while Entra registration is pending, set `ENABLE_PRODUCTION_DEMO=true`, `ENABLE_DEMO_PERSONAS=true`, `ENABLE_ENTRA_AUTH=false` and `CONTRACT_PROCESSOR=disabled`. This explicit exception exposes the seeded persona switch and must not be used with live contract processing or retained client data. Remove it as soon as Entra is provisioned.
 

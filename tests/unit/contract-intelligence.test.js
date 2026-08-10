@@ -58,6 +58,50 @@ describe("contract intelligence safeguards", () => {
     }
   });
 
+  it("requires complete R2 credentials whenever R2 is the production asset store", () => {
+    const keys = [
+      "NODE_ENV",
+      "MONGODB_URI",
+      "CONTRACT_ASSET_STORE",
+      "CONTRACT_PROCESSOR",
+      "ENABLE_PRODUCTION_DEMO",
+      "ENABLE_ENTRA_AUTH",
+      "ENABLE_DEMO_PERSONAS",
+      "R2_ENDPOINT",
+      "R2_BUCKET",
+      "R2_ACCESS_KEY_ID",
+      "R2_SECRET_ACCESS_KEY",
+    ];
+    const previous = Object.fromEntries(
+      keys.map((key) => [key, process.env[key]]),
+    );
+    try {
+      Object.assign(process.env, {
+        NODE_ENV: "production",
+        MONGODB_URI: "mongodb://configured",
+        CONTRACT_ASSET_STORE: "r2",
+        CONTRACT_PROCESSOR: "disabled",
+        ENABLE_PRODUCTION_DEMO: "true",
+        ENABLE_ENTRA_AUTH: "false",
+        ENABLE_DEMO_PERSONAS: "true",
+        R2_ENDPOINT: "https://account.r2.cloudflarestorage.com",
+        R2_BUCKET: "private-bucket",
+        R2_ACCESS_KEY_ID: "configured-access-key",
+      });
+      delete process.env.R2_SECRET_ACCESS_KEY;
+      expect(() => validateProductionEnvironment()).toThrow(
+        /R2_SECRET_ACCESS_KEY/,
+      );
+      process.env.R2_SECRET_ACCESS_KEY = "configured-secret";
+      expect(() => validateProductionEnvironment()).not.toThrow();
+    } finally {
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    }
+  });
+
   it("orders authoritative documents ahead of applications and templates", () => {
     const ordered = orderDocumentPackage([
       { id: "application", documentType: "APPLICATION" },

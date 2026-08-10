@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { put } from "@vercel/blob/client";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -11,7 +10,12 @@ import {
   ShieldCheck,
   WarningCircle,
 } from "@phosphor-icons/react";
-import { api, openPrivateAsset, uploadLocalAsset } from "../lib/api.js";
+import {
+  api,
+  openPrivateAsset,
+  uploadIssuedAsset,
+  uploadLocalAsset,
+} from "../lib/api.js";
 import { formatDate } from "../lib/format.js";
 import {
   Button,
@@ -75,15 +79,12 @@ async function uploadContractFile(file, importId) {
       confidentiality: "RESTRICTED",
     },
   });
-  const uploaded = await put(issued.data.pathname, file, {
-    access: "private",
-    token: issued.data.token,
-  });
+  const uploadedPathname = await uploadIssuedAsset(file, issued.data);
   const completed = await api("/assets/upload-complete", {
     method: "POST",
     body: {
       ticketId: issued.data.ticketId,
-      pathname: uploaded.pathname,
+      pathname: uploadedPathname,
     },
   });
   return completed.data;

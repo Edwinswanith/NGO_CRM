@@ -8,11 +8,11 @@ The CRM remains the source of truth. Contracts and supporting files are private 
 
 ## Local development mode
 
-Asset storage and intelligence processing are independent. For local UAT, set `CONTRACT_ASSET_STORE=local` and `VITE_CONTRACT_ASSET_STORE=local`; source files are stored under the ignored `.local-store/` directory. Set `CONTRACT_PROCESSOR=fixture` for a transparent no-LLM run, or `CONTRACT_PROCESSOR=gemini` plus a server-only `GEMINI_API_KEY` to exercise the real specialist pipeline against local files. The legacy `CONTRACT_STORAGE=local` setting remains a fixture-compatible fallback. Local storage and the fixture processor are rejected during production startup.
+Asset storage and intelligence processing are independent. For local UAT, set `CONTRACT_ASSET_STORE=local` and `VITE_CONTRACT_ASSET_STORE=local`; source files are stored under the ignored `.local-store/` directory. Production can use private Cloudflare R2 storage by setting both asset-store values to `r2` and configuring `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` on the server. R2 objects receive unique keys beneath the `connected-growth-platform/` prefix, so concurrent uploads and historic source citations cannot overwrite one another. Set `CONTRACT_PROCESSOR=fixture` for a transparent no-LLM run, or `CONTRACT_PROCESSOR=gemini` plus a server-only `GEMINI_API_KEY` to exercise the real specialist pipeline against local files. The legacy `CONTRACT_STORAGE=local` setting remains a fixture-compatible fallback. Local storage and the fixture processor are rejected during production startup.
 
 ```mermaid
 flowchart LR
-  A[Entra user] --> B[Local or private Blob upload]
+  A[Entra user] --> B[Local or private R2 or Blob upload]
   B --> C[Malware clearance]
   C --> D[Page paragraph table and range manifest]
   D --> E1[Project specialist]
@@ -34,7 +34,7 @@ flowchart LR
 
 - Entra bearer tokens are verified with the tenant JWKS, issuer and API audience. The immutable `oid` claim maps to `users.externalOid`; browser role values are ignored.
 - Development persona headers are unavailable in production.
-- Contract source files use direct-to-Blob uploads and never pass through the 2 MB JSON API body.
+- Contract source files use short-lived direct-to-R2 or direct-to-Blob uploads and never pass through the JSON API body.
 - File extension, declared MIME, magic bytes, size, package size, checksum and OpenXML decompression limits are checked. Image metadata is removed.
 - Production contract processing requires a malware scanner result of `CLEAN`. Basic validation is limited to non-production UAT fixtures.
 - PDF pages, DOCX paragraphs/tables and XLSX row ranges become stable hashed source units. DOCX paragraphs duplicated inside canonical table units are accounted for without being sent to Gemini twice. The manifest records expected, readable, analysis and duplicate counts; parser-limit truncation is a blocker rather than a silent omission.
@@ -69,7 +69,27 @@ Strict action routers own sensitive writes. The generic resource patch endpoint 
 
 ## Required environment
 
-Production startup fails closed unless MongoDB and Entra are configured. Enabling contract intelligence additionally requires private Blob, Gemini and malware scanning. See `.env.example` for exact variable names. Gemini credentials are server-only and must never use a `VITE_` prefix.
+Production startup fails closed unless MongoDB and Entra are configured. An R2 deployment requires all four `R2_` server variables. Enabling contract intelligence additionally requires private asset storage, Gemini and malware scanning. See `.env.example` for exact variable names. Gemini and R2 credentials are server-only and must never use a `VITE_` prefix.
+
+R2 browser uploads use presigned `PUT` URLs and therefore require a bucket CORS policy. Add or merge this rule in Cloudflare R2 > `mediscript` > Settings > CORS Policy; do not replace unrelated rules in a shared bucket:
+
+```json
+[
+  {
+    "AllowedOrigins": [
+      "https://ngo-crm-blue.vercel.app",
+      "http://127.0.0.1:4173",
+      "http://localhost:4173"
+    ],
+    "AllowedMethods": ["PUT"],
+    "AllowedHeaders": ["Content-Type"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+The S3 object credential can upload and read files but may not be authorised to edit bucket CORS. Use the Cloudflare dashboard or a Cloudflare API token with bucket configuration permission for this one-time setting.
 
 The Workflow SDK sources are validated and built with:
 

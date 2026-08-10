@@ -13,6 +13,7 @@ import {
 } from "@vercel/blob";
 import { generateClientTokenFromReadWriteToken } from "@vercel/blob/client";
 import { canAction } from "./catalog.mjs";
+import { contractAssetStore } from "./contract-runtime.mjs";
 import {
   isLocalAsset,
   localAssetPath,
@@ -20,6 +21,12 @@ import {
   removeLocalAsset,
   saveLocalAsset,
 } from "./local-store.mjs";
+import {
+  createR2Store,
+  isR2Asset,
+  r2Configured,
+  r2ObjectKey,
+} from "./r2-store.mjs";
 import { actorFrom, recordAudit } from "./request-context.mjs";
 
 const allowedMimeTypes = Object.freeze([
@@ -166,18 +173,24 @@ export class MalwareScanAdapter {
     }
     try {
       const validUntil = Date.now() + 5 * 60 * 1000;
-      const signed = await issueSignedToken({
-        pathname: asset.pathname,
-        operations: ["get"],
-        validUntil,
-        token: process.env.BLOB_READ_WRITE_TOKEN,
-      });
-      const { presignedUrl } = await presignUrl(signed, {
-        operation: "get",
-        pathname: asset.pathname,
-        validUntil,
-        access: "private",
-      });
+      let downloadUrl;
+      if (isR2Asset(asset)) {
+        downloadUrl = await createR2Store().issueDownload(asset.pathname, 300);
+      } else {
+        const signed = await issueSignedToken({
+          pathname: asset.pathname,
+          operations: ["get"],
+          validUntil,
+          token: process.env.BLOB_READ_WRITE_TOKEN,
+        });
+        const { presignedUrl } = await presignUrl(signed, {
+          operation: "get",
+          pathname: asset.pathname,
+          validUntil,
+          access: "private",
+        });
+        downloadUrl = presignedUrl;
+      }
       const response = await fetch(process.env.MALWARE_SCANNER_URL, {
         method: "POST",
         signal: AbortSignal.timeout(30_000),
@@ -189,7 +202,7 @@ export class MalwareScanAdapter {
         },
         body: JSON.stringify({
           assetId: asset._id,
-          downloadUrl: presignedUrl,
+          downloadUrl,
           downloadExpiresAt: new Date(validUntil),
           checksum: asset.checksum,
           mimeType: asset.mimeType,
@@ -217,6 +230,8 @@ export class MalwareScanAdapter {
 
 export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
   const router = express.Router();
+  let r2Store;
+  const getR2Store = () => (r2Store ||= createR2Store());
 
   router.post("/assets/upload-token", async (req, res) => {
     const actor = await actorFrom(req, db);
@@ -236,7 +251,12 @@ export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
       return res
         .status(413)
         .json({ error: "The file exceeds the allowed size for this type" });
-    if (!process.env.BLOB_READ_WRITE_TOKEN)
+    const storageProvider = contractAssetStore();
+    if (storageProvider === "r2" && !r2Configured())
+      return res
+        .status(503)
+        .json({ error: "Cloudflare R2 storage is not configured" });
+    if (storageProvider === "blob" && !process.env.BLOB_READ_WRITE_TOKEN)
       return res
         .status(503)
         .json({ error: "Private file storage is not configured" });
@@ -255,17 +275,32 @@ export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
       if (!context.projectId)
         return res.status(404).json({ error: "Event record not found" });
     }
-    const pathname = logicalPath(input, assetId, context);
+    const pathname =
+      storageProvider === "r2"
+        ? r2ObjectKey(logicalPath(input, assetId, context))
+        : logicalPath(input, assetId, context);
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-    const token = await generateClientTokenFromReadWriteToken({
-      pathname,
-      token: process.env.BLOB_READ_WRITE_TOKEN,
-      maximumSizeInBytes: maxSize(input),
-      allowedContentTypes: [input.mimeType],
-      validUntil: expiresAt.valueOf(),
-      addRandomSuffix: false,
-      allowOverwrite: false,
-    });
+    let uploadAuthorization;
+    if (storageProvider === "r2") {
+      uploadAuthorization = {
+        uploadUrl: await getR2Store().issueUpload({
+          pathname,
+          mimeType: input.mimeType,
+        }),
+      };
+    } else {
+      uploadAuthorization = {
+        token: await generateClientTokenFromReadWriteToken({
+          pathname,
+          token: process.env.BLOB_READ_WRITE_TOKEN,
+          maximumSizeInBytes: maxSize(input),
+          allowedContentTypes: [input.mimeType],
+          validUntil: expiresAt.valueOf(),
+          addRandomSuffix: false,
+          allowOverwrite: false,
+        }),
+      };
+    }
     await db.collection("assetUploadTickets").insertOne({
       _id: ticketId,
       assetId,
@@ -275,10 +310,18 @@ export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
       expiresAt,
       createdBy: actor._id,
       status: "ISSUED",
+      storageProvider,
     });
-    res
-      .status(201)
-      .json({ data: { ticketId, assetId, pathname, token, expiresAt } });
+    res.status(201).json({
+      data: {
+        ticketId,
+        assetId,
+        pathname,
+        storageProvider,
+        expiresAt,
+        ...uploadAuthorization,
+      },
+    });
   });
 
   router.post(
@@ -396,43 +439,71 @@ export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
       return res
         .status(400)
         .json({ error: "Uploaded pathname does not match the issued token" });
-    const metadata = await head(ticket.pathname, {
-      token: process.env.BLOB_READ_WRITE_TOKEN,
-    });
-    if (metadata.size > maxSize(ticket))
+    const r2 = ticket.storageProvider === "r2";
+    const metadata = r2
+      ? await getR2Store().head(ticket.pathname)
+      : await head(ticket.pathname, {
+          token: process.env.BLOB_READ_WRITE_TOKEN,
+        });
+    if (metadata.size > maxSize(ticket)) {
+      if (r2) await getR2Store().remove(ticket.pathname);
       return res
         .status(413)
         .json({ error: "Uploaded file exceeds its allowed size" });
-    const remote = await get(ticket.pathname, {
-      access: "private",
-      token: process.env.BLOB_READ_WRITE_TOKEN,
-      useCache: false,
-    });
-    if (!remote || remote.statusCode !== 200)
-      return res
-        .status(409)
-        .json({ error: "Uploaded file could not be validated" });
-    let buffer = await streamToBuffer(remote.stream, maxSize(ticket));
+    }
+    if (
+      r2 &&
+      metadata.mimeType &&
+      metadata.mimeType !== "application/octet-stream" &&
+      metadata.mimeType !== ticket.mimeType
+    ) {
+      await getR2Store().remove(ticket.pathname);
+      return res.status(400).json({
+        error: "Stored content type does not match the upload ticket",
+      });
+    }
+    let buffer;
+    if (r2) {
+      buffer = await getR2Store().read(ticket.pathname, maxSize(ticket));
+    } else {
+      const remote = await get(ticket.pathname, {
+        access: "private",
+        token: process.env.BLOB_READ_WRITE_TOKEN,
+        useCache: false,
+      });
+      if (!remote || remote.statusCode !== 200)
+        return res
+          .status(409)
+          .json({ error: "Uploaded file could not be validated" });
+      buffer = await streamToBuffer(remote.stream, maxSize(ticket));
+    }
     const detected = await fileTypeFromBuffer(buffer.subarray(0, 8192));
     if (!mimeMatches(detected, ticket.mimeType)) {
-      await del(ticket.pathname, { token: process.env.BLOB_READ_WRITE_TOKEN });
+      if (r2) await getR2Store().remove(ticket.pathname);
+      else
+        await del(ticket.pathname, {
+          token: process.env.BLOB_READ_WRITE_TOKEN,
+        });
       return res
         .status(400)
         .json({ error: "File contents do not match the declared file type" });
     }
     if (imageTypes.has(ticket.mimeType)) {
       buffer = await sharp(buffer).rotate().toBuffer();
-      await put(ticket.pathname, buffer, {
-        access: "private",
-        token: process.env.BLOB_READ_WRITE_TOKEN,
-        contentType: ticket.mimeType,
-        allowOverwrite: true,
-      });
+      if (r2) await getR2Store().put(ticket.pathname, buffer, ticket.mimeType);
+      else
+        await put(ticket.pathname, buffer, {
+          access: "private",
+          token: process.env.BLOB_READ_WRITE_TOKEN,
+          contentType: ticket.mimeType,
+          allowOverwrite: true,
+        });
     }
     const asset = {
       _id: ticket.assetId,
       name: ticket.fileName,
       pathname: ticket.pathname,
+      storageProvider: ticket.storageProvider || "blob",
       checksum: createHash("sha256").update(buffer).digest("hex"),
       mimeType: ticket.mimeType,
       size: buffer.length,
@@ -583,18 +654,24 @@ export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
       return res.sendFile(localAssetPath(asset));
     }
     const validUntil = Date.now() + 5 * 60 * 1000;
-    const signed = await issueSignedToken({
-      pathname: asset.pathname,
-      operations: ["get"],
-      validUntil,
-      token: process.env.BLOB_READ_WRITE_TOKEN,
-    });
-    const { presignedUrl } = await presignUrl(signed, {
-      operation: "get",
-      pathname: asset.pathname,
-      validUntil,
-      access: "private",
-    });
+    let downloadUrl;
+    if (isR2Asset(asset)) {
+      downloadUrl = await getR2Store().issueDownload(asset.pathname, 300);
+    } else {
+      const signed = await issueSignedToken({
+        pathname: asset.pathname,
+        operations: ["get"],
+        validUntil,
+        token: process.env.BLOB_READ_WRITE_TOKEN,
+      });
+      const { presignedUrl } = await presignUrl(signed, {
+        operation: "get",
+        pathname: asset.pathname,
+        validUntil,
+        access: "private",
+      });
+      downloadUrl = presignedUrl;
+    }
     await recordAudit(
       db,
       actor,
@@ -604,7 +681,7 @@ export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
       "Short-lived private download authorized",
       { expiresAt: new Date(validUntil) },
     );
-    res.json({ data: { url: presignedUrl, expiresAt: new Date(validUntil) } });
+    res.json({ data: { url: downloadUrl, expiresAt: new Date(validUntil) } });
   });
 
   router.delete("/assets/:id", async (req, res) => {
@@ -626,6 +703,7 @@ export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
           "An active contract uses this asset; apply retention controls instead",
       });
     if (isLocalAsset(asset)) await removeLocalAsset(asset);
+    else if (isR2Asset(asset)) await getR2Store().remove(asset.pathname);
     else
       await del(asset.pathname, { token: process.env.BLOB_READ_WRITE_TOKEN });
     const result = await db.collection("assets").findOneAndUpdate(

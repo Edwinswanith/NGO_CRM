@@ -4,6 +4,7 @@ import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import mammoth from "mammoth";
 import { isLocalAsset, readLocalAsset } from "./local-store.mjs";
+import { createR2Store, isR2Asset } from "./r2-store.mjs";
 
 let pdfJsRuntime;
 
@@ -33,11 +34,9 @@ async function streamToBuffer(stream, limit = 50 * 1024 * 1024) {
 }
 
 export async function downloadAssetBuffer(asset) {
-  if (isLocalAsset(asset))
-    return readLocalAsset(
-      asset,
-      Math.min(Number(asset.size || 0) + 1_048_576, 51 * 1024 * 1024),
-    );
+  const limit = Math.min(Number(asset.size || 0) + 1_048_576, 51 * 1024 * 1024);
+  if (isLocalAsset(asset)) return readLocalAsset(asset, limit);
+  if (isR2Asset(asset)) return createR2Store().read(asset.pathname, limit);
   const result = await get(asset.pathname, {
     access: "private",
     token: process.env.BLOB_READ_WRITE_TOKEN,
@@ -45,10 +44,7 @@ export async function downloadAssetBuffer(asset) {
   });
   if (!result || result.statusCode !== 200)
     throw new Error(`Private asset ${asset._id} could not be read`);
-  return streamToBuffer(
-    result.stream,
-    Math.min(Number(asset.size || 0) + 1_048_576, 51 * 1024 * 1024),
-  );
+  return streamToBuffer(result.stream, limit);
 }
 
 async function parsePdf(asset, buffer) {
