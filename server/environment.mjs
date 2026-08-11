@@ -1,4 +1,9 @@
-import { contractAssetStore, contractProcessor } from "./contract-runtime.mjs";
+import {
+  contractAssetStore,
+  contractProcessor,
+  contractUatEnabled,
+  contractUatSynchronousProcessing,
+} from "./contract-runtime.mjs";
 
 function requireVariables(names) {
   const missing = names.filter((name) => !process.env[name]);
@@ -26,6 +31,7 @@ export function validateProductionEnvironment() {
       "R2_SECRET_ACCESS_KEY",
     ]);
   const productionDemo = process.env.ENABLE_PRODUCTION_DEMO === "true";
+  const contractUat = contractUatEnabled();
   if (productionDemo) {
     if (process.env.ENABLE_ENTRA_AUTH === "true")
       throw new Error(
@@ -33,10 +39,29 @@ export function validateProductionEnvironment() {
       );
     if (process.env.ENABLE_DEMO_PERSONAS !== "true")
       throw new Error("Production demo mode requires the demo personas switch");
-    if (processor !== "disabled")
+    if (processor !== "disabled" && !contractUat)
       throw new Error(
         "Contract intelligence must remain disabled in production demo mode",
       );
+    if (contractUat) {
+      if (processor !== "gemini")
+        throw new Error(
+          "Sample contract UAT requires the Gemini contract processor",
+        );
+      if (assetStore !== "r2")
+        throw new Error("Sample contract UAT requires Cloudflare R2 storage");
+      if (process.env.ALLOW_UAT_SAMPLE_FILE_VALIDATION !== "true")
+        throw new Error(
+          "Sample contract UAT requires the sample-file validation acknowledgement",
+        );
+      if (
+        process.env.ENABLE_DURABLE_WORKFLOW !== "true" &&
+        !contractUatSynchronousProcessing()
+      )
+        throw new Error(
+          "Sample contract UAT requires synchronous processing or a durable workflow",
+        );
+    }
   } else {
     if (process.env.ENABLE_ENTRA_AUTH !== "true")
       throw new Error(
@@ -54,7 +79,7 @@ export function validateProductionEnvironment() {
   }
   if (processor !== "disabled") {
     if (assetStore === "blob") requireVariables(["BLOB_READ_WRITE_TOKEN"]);
-    requireVariables(["MALWARE_SCANNER_URL"]);
+    if (!contractUat) requireVariables(["MALWARE_SCANNER_URL"]);
     if (processor === "gemini") requireVariables(["GEMINI_API_KEY"]);
     if (process.env.ALLOW_BASIC_FILE_VALIDATION === "true")
       throw new Error(
@@ -66,7 +91,8 @@ export function validateProductionEnvironment() {
       );
     if (
       processor === "gemini" &&
-      process.env.ENABLE_DURABLE_WORKFLOW !== "true"
+      process.env.ENABLE_DURABLE_WORKFLOW !== "true" &&
+      !contractUatSynchronousProcessing()
     )
       throw new Error(
         "Durable contract workflow must be enabled in production",

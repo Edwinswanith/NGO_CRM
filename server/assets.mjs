@@ -13,7 +13,12 @@ import {
 } from "@vercel/blob";
 import { generateClientTokenFromReadWriteToken } from "@vercel/blob/client";
 import { canAction } from "./catalog.mjs";
-import { contractAssetStore } from "./contract-runtime.mjs";
+import {
+  CONTRACT_UAT_UPLOAD_LIMIT_BYTES,
+  contractAssetStore,
+  contractUatEnabled,
+  contractUatUploadsPerHour,
+} from "./contract-runtime.mjs";
 import {
   isLocalAsset,
   localAssetPath,
@@ -165,6 +170,14 @@ export class MalwareScanAdapter {
   async scan(asset) {
     if (!process.env.MALWARE_SCANNER_URL) {
       if (
+        contractUatEnabled() &&
+        process.env.ALLOW_UAT_SAMPLE_FILE_VALIDATION === "true"
+      )
+        return {
+          status: "CLEAN",
+          provider: "sample-contract-uat-validation",
+        };
+      if (
         process.env.NODE_ENV !== "production" &&
         process.env.ALLOW_BASIC_FILE_VALIDATION === "true"
       )
@@ -228,9 +241,13 @@ export class MalwareScanAdapter {
   }
 }
 
-export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
+export function createAssetRouter(
+  db,
+  scanner = new MalwareScanAdapter(),
+  { r2Store: configuredR2Store } = {},
+) {
   const router = express.Router();
-  let r2Store;
+  let r2Store = configuredR2Store;
   const getR2Store = () => (r2Store ||= createR2Store());
 
   router.post("/assets/upload-token", async (req, res) => {
@@ -323,6 +340,126 @@ export function createAssetRouter(db, scanner = new MalwareScanAdapter()) {
       },
     });
   });
+
+  router.post(
+    "/assets/upload-uat-contract",
+    express.raw({ type: allowedMimeTypes, limit: "4mb" }),
+    async (req, res) => {
+      if (
+        !contractUatEnabled() ||
+        contractAssetStore() !== "r2" ||
+        !r2Configured()
+      )
+        return res
+          .status(404)
+          .json({ error: "Sample contract UAT upload is not enabled" });
+      const actor = await actorFrom(req, db);
+      if (!canAction(actor.role, "contract.upload"))
+        return res
+          .status(403)
+          .json({ error: "Not permitted to upload this asset" });
+      if (!Buffer.isBuffer(req.body) || !req.body.length)
+        return res.status(400).json({ error: "The uploaded file is empty" });
+      if (req.body.length > CONTRACT_UAT_UPLOAD_LIMIT_BYTES)
+        return res.status(413).json({
+          error: "Sample contract UAT files cannot exceed 4 MB",
+        });
+
+      const recentUploadCount = await db.collection("assets").countDocuments({
+        uatSampleOnly: true,
+        createdAt: { $gte: new Date(Date.now() - 60 * 60 * 1000) },
+      });
+      if (recentUploadCount >= contractUatUploadsPerHour())
+        return res.status(429).json({
+          error:
+            "The sample contract UAT upload limit has been reached. Try again later.",
+        });
+
+      const mimeType = String(req.headers["content-type"] || "").split(
+        ";",
+        1,
+      )[0];
+      const encodedName = String(req.headers["x-file-name"] || "");
+      let fileName;
+      try {
+        fileName = decodeURIComponent(encodedName);
+      } catch {
+        return res.status(400).json({ error: "The file name is not valid" });
+      }
+      const input = tokenSchema.parse({
+        purpose: "CONTRACT_SOURCE",
+        ownerType: "contractImport",
+        ownerId: String(req.headers["x-owner-id"] || ""),
+        fileName,
+        mimeType,
+        size: req.body.length,
+        confidentiality: String(
+          req.headers["x-confidentiality"] || "RESTRICTED",
+        ),
+      });
+
+      let buffer = req.body;
+      const detected = await fileTypeFromBuffer(buffer);
+      if (!mimeMatches(detected, input.mimeType))
+        return res.status(400).json({
+          error: "File contents do not match the declared file type",
+        });
+      if (imageTypes.has(input.mimeType))
+        buffer = await sharp(buffer).rotate().toBuffer();
+
+      const assetId = `asset-${randomUUID()}`;
+      const pathname = r2ObjectKey(logicalPath(input, assetId));
+      const now = new Date();
+      const asset = {
+        _id: assetId,
+        name: input.fileName,
+        pathname,
+        storageProvider: "r2",
+        checksum: createHash("sha256").update(buffer).digest("hex"),
+        mimeType: input.mimeType,
+        size: buffer.length,
+        purpose: input.purpose,
+        confidentiality: input.confidentiality,
+        ownerType: input.ownerType,
+        ownerId: input.ownerId,
+        linkedRecords: [{ type: input.ownerType, id: input.ownerId }],
+        quarantineStatus: "QUARANTINED",
+        evidenceStatus: "UNVERIFIED",
+        publicationConsent: false,
+        uatSampleOnly: true,
+        retentionExpiresAt: new Date(now.valueOf() + 7 * 24 * 60 * 60 * 1000),
+        createdAt: now,
+        createdBy: actor._id,
+        version: 1,
+      };
+      const store = getR2Store();
+      try {
+        await store.put(asset.pathname, buffer, asset.mimeType);
+        const scan = await scanner.scan(asset);
+        asset.quarantineStatus = scan.status;
+        asset.scan = { ...scan, scannedAt: new Date() };
+        await db.collection("assets").insertOne(asset);
+      } catch (error) {
+        await store.remove(asset.pathname).catch(() => {});
+        throw error;
+      }
+      await recordAudit(
+        db,
+        actor,
+        "asset.uat-sample-uploaded",
+        "assets",
+        asset._id,
+        "Sample contract stored for temporary UAT",
+        {
+          purpose: asset.purpose,
+          quarantineStatus: asset.quarantineStatus,
+          validationProvider: asset.scan.provider,
+          retentionExpiresAt: asset.retentionExpiresAt,
+        },
+      );
+      return res.status(201).json({ data: asset });
+    },
+  );
 
   router.post(
     "/assets/upload-local",

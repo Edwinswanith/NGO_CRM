@@ -6,6 +6,7 @@ test("Vercel configuration preserves API routing and SPA navigation", async () =
   const config = JSON.parse(await readFile("vercel.json", "utf8"));
   assert.equal(config.framework, "vite");
   assert.equal(config.outputDirectory, "dist/client");
+  assert.equal(config.functions["api/index.mjs"].maxDuration, 300);
   assert.deepEqual(config.rewrites[0], {
     source: "/api/:path*",
     destination: "/api",

@@ -71,6 +71,12 @@ Strict action routers own sensitive writes. The generic resource patch endpoint 
 
 Production startup fails closed unless MongoDB and Entra are configured. An R2 deployment requires all four `R2_` server variables. Enabling contract intelligence additionally requires private asset storage, Gemini and malware scanning. See `.env.example` for exact variable names. Gemini and R2 credentials are server-only and must never use a `VITE_` prefix.
 
+### Temporary sample-contract UAT without Entra
+
+The production demo can expose a deliberately narrower contract test while Entra registration and malware scanning are pending. Set `ENABLE_PRODUCTION_DEMO=true`, `ENABLE_DEMO_PERSONAS=true`, `ENABLE_ENTRA_AUTH=false`, `ENABLE_CONTRACT_UAT=true`, `ALLOW_UAT_SAMPLE_FILE_VALIDATION=true`, `CONTRACT_UAT_SYNC_PROCESSING=true`, `VITE_CONTRACT_UAT=true`, `CONTRACT_PROCESSOR=gemini` and both asset-store values to `r2`. The server proxies each upload to avoid browser bucket-CORS dependencies, limits each file to 4 MB, checks its file signature and checksum, rate-limits the public UAT endpoint, and records a seven-day retention expiry.
+
+This is not a malware scan and is not suitable for personal data, confidential agreements or unrestricted production use. The UI labels the mode accordingly. Normal production remains fail-closed and still requires Entra, malware scanning and durable processing.
+
 R2 browser uploads use presigned `PUT` URLs and therefore require a bucket CORS policy. Add or merge this rule in Cloudflare R2 > `mediscript` > Settings > CORS Policy; do not replace unrelated rules in a shared bucket:
 
 ```json

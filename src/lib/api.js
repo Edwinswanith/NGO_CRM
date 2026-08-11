@@ -89,6 +89,37 @@ export async function uploadLocalAsset(
   return payload;
 }
 
+export async function uploadUatContractAsset(
+  file,
+  { ownerId, confidentiality = "RESTRICTED" } = {},
+) {
+  const headers = await authHeaders();
+  const response = await fetch("/api/assets/upload-uat-contract", {
+    method: "POST",
+    headers: {
+      ...headers,
+      "content-type": file.type,
+      "x-file-name": encodeURIComponent(file.name),
+      "x-owner-id": ownerId,
+      "x-confidentiality": confidentiality,
+    },
+    body: file,
+  });
+  const contentType = response.headers.get("content-type") || "";
+  const payload = contentType.includes("application/json")
+    ? await response.json().catch(() => ({}))
+    : {};
+  if (!response.ok) {
+    const error = new Error(
+      payload.error || "The sample contract could not be stored",
+    );
+    error.status = response.status;
+    error.details = payload;
+    throw error;
+  }
+  return payload;
+}
+
 export async function uploadIssuedAsset(file, issued) {
   if (issued.storageProvider === "r2") {
     const response = await fetch(issued.uploadUrl, {

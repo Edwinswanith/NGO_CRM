@@ -14,6 +14,8 @@ import { start } from "workflow/api";
 import {
   contractIntelligenceEnabled,
   contractProcessor,
+  contractUatEnabled,
+  contractUatSynchronousProcessing,
 } from "./contract-runtime.mjs";
 import {
   buildHumanQuestions,
@@ -546,8 +548,9 @@ export function createContractRouter(db) {
       assets.some((asset) => asset.quarantineStatus !== "CLEAN")
     )
       return res.status(409).json({
-        error:
-          "All contract files must pass malware scanning before extraction",
+        error: contractUatEnabled()
+          ? "All sample contract files must pass structural validation before extraction"
+          : "All contract files must pass malware scanning before extraction",
       });
     const explicitFixture = req.body.fixture;
     if (explicitFixture && process.env.ENABLE_AGENT_FIXTURES !== "true")
@@ -657,11 +660,6 @@ export function createContractRouter(db) {
     );
     if (!queued)
       return res.status(409).json({ error: "The import state changed" });
-    if (!workflowRunId) {
-      void runContractAgentPipeline(db, existing._id, { processor }).catch(
-        () => {},
-      );
-    }
     await recordAudit(
       db,
       actor,
@@ -671,6 +669,25 @@ export function createContractRouter(db) {
       "Contract specialist extraction started",
       { processor, workflowRunId, testRun: processor === "fixture" },
     );
+    if (!workflowRunId && contractUatSynchronousProcessing()) {
+      try {
+        await runContractAgentPipeline(db, existing._id, { processor });
+        const completed = await db
+          .collection("contractImports")
+          .findOne({ _id: existing._id });
+        return res.json({ data: completed });
+      } catch {
+        return res.status(502).json({
+          error:
+            "Contract extraction did not complete. Open the import to review the failed stage and retry.",
+        });
+      }
+    }
+    if (!workflowRunId) {
+      void runContractAgentPipeline(db, existing._id, { processor }).catch(
+        () => {},
+      );
+    }
     return res.status(202).json({ data: queued });
   });
 

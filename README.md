@@ -176,6 +176,8 @@ Deploy and migrate with `ENABLE_CONTRACT_AGENT=false`. Publish and verify the Wo
 
 For a temporary shared prototype while Entra registration is pending, set `ENABLE_PRODUCTION_DEMO=true`, `ENABLE_DEMO_PERSONAS=true`, `ENABLE_ENTRA_AUTH=false` and `CONTRACT_PROCESSOR=disabled`. This explicit exception exposes the seeded persona switch and must not be used with live contract processing or retained client data. Remove it as soon as Entra is provisioned.
 
+For a short, sample-document-only contract test before Entra and a malware scanner are available, the narrower UAT exception can be enabled with `ENABLE_CONTRACT_UAT=true`, `ALLOW_UAT_SAMPLE_FILE_VALIDATION=true`, `CONTRACT_UAT_SYNC_PROCESSING=true` and `VITE_CONTRACT_UAT=true`, alongside demo personas, R2 and Gemini. This public mode accepts only non-sensitive files up to 4 MB, rate-limits uploads, performs file-signature validation rather than malware scanning, and records a seven-day retention expiry. Disable all five UAT/demo switches after testing.
+
 ## Repository and secret safety
 
 This application directory is the repository root. Parent design/research folders, generated builds, local QA screenshots, dependencies, `.vercel` state and environment files are intentionally excluded.

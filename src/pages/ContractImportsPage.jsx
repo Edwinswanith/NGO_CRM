@@ -15,6 +15,7 @@ import {
   openPrivateAsset,
   uploadIssuedAsset,
   uploadLocalAsset,
+  uploadUatContractAsset,
 } from "../lib/api.js";
 import { formatDate } from "../lib/format.js";
 import {
@@ -39,6 +40,8 @@ const lifecycle = [
   "IMPACT_REVIEW",
   "ACTIVE",
 ];
+const contractUat = import.meta.env.VITE_CONTRACT_UAT === "true";
+const contractUatUploadLimit = 4 * 1024 * 1024;
 
 const projectFields = [
   ["name", "Project name"],
@@ -60,6 +63,12 @@ function workflowPosition(state) {
 }
 
 async function uploadContractFile(file, importId) {
+  if (contractUat) {
+    const completed = await uploadUatContractAsset(file, {
+      ownerId: importId,
+    });
+    return completed.data;
+  }
   if (
     (import.meta.env.VITE_CONTRACT_ASSET_STORE ||
       import.meta.env.VITE_CONTRACT_STORAGE) === "local"
@@ -121,6 +130,13 @@ export function ContractImportsPage({ currentUser, showToast }) {
     const selected = [...files];
     if (!selected.length) return;
     if (
+      contractUat &&
+      selected.some((file) => file.size > contractUatUploadLimit)
+    ) {
+      showToast("Sample UAT files cannot exceed 4 MB each", "danger");
+      return;
+    }
+    if (
       selected.reduce((total, file) => total + file.size, 0) >
       200 * 1024 * 1024
     ) {
@@ -143,11 +159,19 @@ export function ContractImportsPage({ currentUser, showToast }) {
         },
       });
       if (created.data.state === "UPLOADED") {
-        await api(`/contract-imports/${created.data._id}/actions/start`, {
-          method: "POST",
-          body: {},
-        });
+        const processingRequest = api(
+          `/contract-imports/${created.data._id}/actions/start`,
+          {
+            method: "POST",
+            body: {},
+          },
+        );
         showToast("Contract package uploaded and extraction started");
+        navigate(`/contract-imports/${created.data._id}`);
+        void processingRequest.catch((reason) =>
+          showToast(reason.message, "danger"),
+        );
+        return;
       } else {
         showToast(
           "Contract package uploaded and quarantined until malware scanning completes",
@@ -204,6 +228,19 @@ export function ContractImportsPage({ currentUser, showToast }) {
           </span>
         </div>
       </div>
+      {contractUat && (
+        <div className="contract-uat-strip">
+          <WarningCircle size={21} />
+          <div>
+            <strong>Sample-contract UAT mode</strong>
+            <span>
+              Use non-sensitive sample documents only. Files receive structural
+              validation, not production malware scanning, and a seven-day
+              retention expiry is recorded for cleanup.
+            </span>
+          </div>
+        </div>
+      )}
       {error && <InlineError message={error} onRetry={load} />}
       <SectionCard
         title="Import queue"
