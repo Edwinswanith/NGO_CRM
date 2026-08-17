@@ -8,6 +8,7 @@ import {
   GitBranch,
   Plus,
   ShieldWarning,
+  Trash,
 } from "@phosphor-icons/react";
 import { api, resources } from "../lib/api.js";
 import { DataTable } from "../components/DataTable.jsx";
@@ -32,6 +33,11 @@ import { GanttPlan } from "../components/GanttPlan.jsx";
 import { ProjectWorkbook } from "../components/ProjectWorkbook.jsx";
 import { ProjectEvents } from "../components/ProjectEvents.jsx";
 import { ProjectCompanies } from "../components/ProjectCompanies.jsx";
+import {
+  ProjectControls,
+  ProjectTargets,
+  SourcePackageNotice,
+} from "../components/ProjectPlanIntelligence.jsx";
 
 const projectViews = [
   "overview",
@@ -59,6 +65,8 @@ export function ProjectDetailPage({ currentUser, showToast }) {
       : "overview",
   );
   const [updateOpen, setUpdateOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [planBusy, setPlanBusy] = useState("");
   const [planAddRequest, setPlanAddRequest] = useState(0);
@@ -66,12 +74,15 @@ export function ProjectDetailPage({ currentUser, showToast }) {
   const [reschedule, setReschedule] = useState(null);
   const load = async () => {
     try {
-      const [project, tasks, orgs, users, plan] = await Promise.all([
+      const [project, tasks, orgs, users, plan, intelligence] = await Promise.all([
         resources.get("projects", id),
         resources.list("tasks", { projectId: id }),
         resources.list("organisations"),
         resources.list("users"),
         api(`/projects/${id}/plan-items`).catch((reason) =>
+          reason.status === 404 ? null : Promise.reject(reason),
+        ),
+        api(`/projects/${id}/plan-intelligence`).catch((reason) =>
           reason.status === 404 ? null : Promise.reject(reason),
         ),
       ]);
@@ -83,12 +94,19 @@ export function ProjectDetailPage({ currentUser, showToast }) {
         }));
         projectRecord.planBaseline = plan.meta?.baseline || null;
         projectRecord.criticalPathIds = plan.meta?.criticalPathIds || [];
+        projectRecord.criticalPathStatus =
+          plan.meta?.criticalPathStatus || "NOT_BASELINED";
       }
       setState({
         project: projectRecord,
         tasks: tasks.data,
         orgs: orgs.data,
         users: users.data,
+        planIntelligence: intelligence?.data || {
+          targetProfile: [],
+          contractControls: [],
+        },
+        sourcePackage: intelligence?.meta?.sourcePackage || null,
       });
     } catch (reason) {
       setError(reason.message);
@@ -128,6 +146,22 @@ export function ProjectDetailPage({ currentUser, showToast }) {
       showToast(reason.message, "danger");
     } finally {
       setSaving(false);
+    }
+  };
+  const deleteProject = async ({ confirmation }) => {
+    setDeleting(true);
+    try {
+      await api(`/projects/${id}`, {
+        method: "DELETE",
+        body: { confirmation },
+      });
+      setDeleteOpen(false);
+      showToast(`${state.project.name} deleted`);
+      navigate("/projects", { replace: true });
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setDeleting(false);
     }
   };
   const savePlanItem = async (payload) => {
@@ -288,6 +322,8 @@ export function ProjectDetailPage({ currentUser, showToast }) {
   if (!state) return <LoadingState rows={9} />;
   const { project, tasks } = state;
   const manager = state.users.find((user) => user._id === project.managerId);
+  const creator = state.users.find((user) => user._id === project.createdBy);
+  const canDeleteProject = project.createdBy === currentUser?._id;
   const organisation = state.orgs.find(
     (org) => org._id === project.organisationId,
   );
@@ -308,6 +344,15 @@ export function ProjectDetailPage({ currentUser, showToast }) {
         action={
           tab === "plan" ? (
             <div className="action-row">
+              {canDeleteProject && (
+                <Button
+                  variant="danger-ghost"
+                  icon={Trash}
+                  aria-label="Delete project"
+                  title="Delete project"
+                  onClick={() => setDeleteOpen(true)}
+                />
+              )}
               <Button
                 variant="secondary"
                 icon={GitBranch}
@@ -328,6 +373,15 @@ export function ProjectDetailPage({ currentUser, showToast }) {
             </div>
           ) : (
             <div className="action-row">
+              {canDeleteProject && (
+                <Button
+                  variant="danger-ghost"
+                  icon={Trash}
+                  aria-label="Delete project"
+                  title="Delete project"
+                  onClick={() => setDeleteOpen(true)}
+                />
+              )}
               <Button
                 variant="secondary"
                 icon={ClipboardText}
@@ -381,8 +435,10 @@ export function ProjectDetailPage({ currentUser, showToast }) {
             </strong>
           </div>
           <div>
-            <small>Sponsor</small>
-            <strong>Hannah Lewis</strong>
+            <small>Created by</small>
+            <strong>
+              {creator?.name || project.createdBy || "Not recorded"}
+            </strong>
           </div>
           <div>
             <small>Progress</small>
@@ -538,17 +594,22 @@ export function ProjectDetailPage({ currentUser, showToast }) {
         </div>
       )}
       {tab === "plan" && (
-        <GanttPlan
-          project={project}
-          users={state.users}
-          canEdit={canWrite(currentUser, "projects")}
-          canReport={canWrite(currentUser, "reports")}
-          busy={Boolean(planBusy)}
-          addRequest={planAddRequest}
-          onSave={savePlanItem}
-          onPreviewReschedule={previewReschedule}
-          onCreateReport={createEvidenceReport}
-        />
+        <div className="project-plan-stack">
+          <SourcePackageNotice sourcePackage={state.sourcePackage} />
+          <GanttPlan
+            project={project}
+            users={state.users}
+            canEdit={canWrite(currentUser, "projects")}
+            canReport={canWrite(currentUser, "reports")}
+            busy={Boolean(planBusy)}
+            addRequest={planAddRequest}
+            onSave={savePlanItem}
+            onPreviewReschedule={previewReschedule}
+            onCreateReport={createEvidenceReport}
+          />
+          <ProjectTargets rows={state.planIntelligence.targetProfile} />
+          <ProjectControls rows={state.planIntelligence.contractControls} />
+        </div>
       )}
       {tab === "companies" && (
         <ProjectCompanies
@@ -785,6 +846,28 @@ export function ProjectDetailPage({ currentUser, showToast }) {
           )}
         </SectionCard>
       )}
+      <RecordForm
+        open={deleteOpen}
+        title="Delete project"
+        description="This two-step safety check removes the project and its linked delivery records from active views. Type DELETE exactly to continue."
+        fields={[
+          {
+            key: "confirmation",
+            label: "Type DELETE to confirm",
+            required: true,
+            full: true,
+            help: "The confirmation is case-sensitive.",
+            validate: (value) =>
+              value === "DELETE" ? null : "Enter DELETE exactly as shown",
+          },
+        ]}
+        initialValues={{ confirmation: "" }}
+        onClose={() => setDeleteOpen(false)}
+        onSubmit={deleteProject}
+        busy={deleting}
+        submitLabel="Delete project"
+        submitVariant="danger"
+      />
       <RecordForm
         open={baselineOpen}
         title="Record an immutable plan baseline"

@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import { Button, Drawer } from "./ui.jsx";
 
+function isRequired(field, values) {
+  return typeof field.required === "function"
+    ? field.required(values)
+    : Boolean(field.required);
+}
+
 export function RecordForm({
   open,
   title,
@@ -10,6 +16,7 @@ export function RecordForm({
   onClose,
   onSubmit,
   submitLabel = "Save record",
+  submitVariant = "primary",
   busy,
 }) {
   const [values, setValues] = useState(initialValues);
@@ -28,7 +35,7 @@ export function RecordForm({
     const nextErrors = {};
     for (const field of fields) {
       if (
-        field.required &&
+        isRequired(field, values) &&
         (field.type === "checkbox"
           ? values[field.key] !== true
           : !String(values[field.key] ?? "").trim())
@@ -75,7 +82,12 @@ export function RecordForm({
           <Button variant="secondary" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" form="record-form" disabled={busy}>
+          <Button
+            type="submit"
+            form="record-form"
+            variant={submitVariant}
+            disabled={busy}
+          >
             {busy ? "Saving…" : submitLabel}
           </Button>
         </>
@@ -89,7 +101,7 @@ export function RecordForm({
           >
             <span>
               {field.label}
-              {field.required && <i aria-hidden="true">*</i>}
+              {isRequired(field, values) && <i aria-hidden="true">*</i>}
             </span>
             {field.type === "select" || field.type === "multiselect" ? (
               <select

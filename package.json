@@ -34,6 +34,7 @@
     "@phosphor-icons/react": "^2.1.10",
     "@vercel/blob": "^2.7.0",
     "@vitejs/plugin-react": "5.0.4",
+    "cfb": "^1.2.2",
     "docx": "^9.7.1",
     "exceljs": "^4.4.0",
     "express": "^5.2.1",

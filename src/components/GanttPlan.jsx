@@ -11,7 +11,7 @@ import {
   Plus,
 } from "@phosphor-icons/react";
 import { RecordForm } from "./RecordForm.jsx";
-import { Button, EmptyState, StatusBadge } from "./ui.jsx";
+import { Button, Drawer, EmptyState, StatusBadge } from "./ui.jsx";
 import { formatDate } from "../lib/format.js";
 import {
   DEMO_TODAY,
@@ -20,6 +20,7 @@ import {
   daysBetween,
   getPlanStats,
   getTimelineWindow,
+  hasPlanDates,
   isoDate,
   planItemTone,
   positionPlanItem,
@@ -27,13 +28,17 @@ import {
 
 const planViews = [
   { value: "timeline", label: "Timeline" },
-  { value: "workstreams", label: "Workstreams" },
+  { value: "activities", label: "Activities" },
   { value: "milestones", label: "Milestones" },
 ];
 
 const kindIcons = {
   Workstream: FolderSimple,
   Deliverable: Flag,
+  Activity: FolderSimple,
+  "Recurring process": CalendarDots,
+  Control: GitBranch,
+  "External dependency": GitBranch,
   Milestone: Diamond,
 };
 
@@ -43,7 +48,7 @@ function planItemInitialValues(item, project) {
     kind: item?.kind || "Deliverable",
     workstream:
       item?.workstream || project.workstreams?.[0]?.name || "Delivery",
-    ownerId: item?.ownerId || project.managerId,
+    ownerId: item ? item.ownerId || "" : project.managerId,
     startDate: isoDate(item?.startDate || DEMO_TODAY),
     endDate: isoDate(item?.endDate || item?.startDate || DEMO_TODAY),
     status: item?.status || "Planned",
@@ -64,18 +69,41 @@ export function GanttPlan({
   onCreateReport,
 }) {
   const [view, setView] = useState("timeline");
-  const [zoom, setZoom] = useState("month");
+  const [zoom, setZoom] = useState("project");
   const [windowAnchor, setWindowAnchor] = useState(null);
   const [ownerFilter, setOwnerFilter] = useState("all");
   const [editingItem, setEditingItem] = useState(null);
+  const [inspectingItem, setInspectingItem] = useState(null);
   const [formOpen, setFormOpen] = useState(false);
   const items = project.planItems || [];
+  const datedItems = items.filter(hasPlanDates);
+  const undatedItems = items.filter((item) => !hasPlanDates(item));
   const baseWindow = getTimelineWindow(project);
-  const windowDays = zoom === "quarter" ? 90 : 35;
-  const window = {
-    start: windowAnchor || baseWindow.start,
-    end: addDays(windowAnchor || baseWindow.start, windowDays),
+  const datedStarts = datedItems
+    .map((item) => isoDate(item.startDate))
+    .filter(Boolean);
+  const datedEnds = datedItems
+    .map((item) => isoDate(item.endDate))
+    .filter(Boolean);
+  const projectStart = isoDate(project.startDate) || baseWindow.start;
+  const projectEnd = isoDate(project.dueDate) || baseWindow.end;
+  const projectWindow = {
+    start: [projectStart, ...datedStarts].sort()[0],
+    end: [projectEnd, ...datedEnds].sort().at(-1),
   };
+  const windowDays =
+    zoom === "project"
+      ? Math.max(1, daysBetween(projectWindow.start, projectWindow.end))
+      : zoom === "quarter"
+        ? 90
+        : 35;
+  const window =
+    zoom === "project"
+      ? projectWindow
+      : {
+          start: windowAnchor || baseWindow.start,
+          end: addDays(windowAnchor || baseWindow.start, windowDays),
+        };
   const ticks = buildTimelineTicks(window.start, window.end);
   const stats = getPlanStats(items);
   const itemById = Object.fromEntries(items.map((item) => [item.id, item]));
@@ -92,9 +120,10 @@ export function GanttPlan({
   const rows = useMemo(
     () =>
       items.filter((item) => {
-        if (view === "workstreams" && item.kind !== "Workstream") return false;
+        if (view === "activities" && item.kind === "Milestone") return false;
         if (view === "milestones" && item.kind !== "Milestone") return false;
         if (ownerFilter !== "all" && item.ownerId !== ownerFilter) return false;
+        if (!hasPlanDates(item)) return false;
         return !(
           daysBetween(item.endDate || item.startDate, window.start) > 0 ||
           daysBetween(window.end, item.startDate) > 0
@@ -211,6 +240,17 @@ export function GanttPlan({
         >
           <button
             type="button"
+            className={zoom === "project" ? "is-active" : ""}
+            aria-pressed={zoom === "project"}
+            onClick={() => {
+              setZoom("project");
+              setWindowAnchor(null);
+            }}
+          >
+            Full plan
+          </button>
+          <button
+            type="button"
             className={zoom === "month" ? "is-active" : ""}
             aria-pressed={zoom === "month"}
             onClick={() => setZoom("month")}
@@ -230,6 +270,7 @@ export function GanttPlan({
           <button
             type="button"
             aria-label={`Show previous ${zoom}`}
+            disabled={zoom === "project"}
             onClick={() => setWindowAnchor(addDays(window.start, -windowDays))}
           >
             <CaretLeft size={15} />
@@ -242,6 +283,7 @@ export function GanttPlan({
           <button
             type="button"
             aria-label={`Show next ${zoom}`}
+            disabled={zoom === "project"}
             onClick={() => setWindowAnchor(addDays(window.start, windowDays))}
           >
             <CaretRight size={15} />
@@ -249,7 +291,10 @@ export function GanttPlan({
           <button
             type="button"
             className="gantt-period-navigation__today"
-            onClick={() => setWindowAnchor(DEMO_TODAY)}
+            onClick={() => {
+              setZoom("month");
+              setWindowAnchor(DEMO_TODAY);
+            }}
           >
             Today
           </button>
@@ -334,21 +379,36 @@ export function GanttPlan({
                 const dependencyNames = (item.dependencyIds || [])
                   .map((dependencyId) => itemById[dependencyId]?.name)
                   .filter(Boolean);
+                const assignedOwner = userById[item.ownerId]?.name || null;
+                const isCritical =
+                  project.criticalPathStatus === "CALCULATED" &&
+                  project.criticalPathIds?.includes(item.id);
                 return (
                   <div
-                    className={`gantt-row ${project.criticalPathIds?.includes(item.id) ? "gantt-row--critical" : ""}`}
+                    className={`gantt-row ${isCritical ? "gantt-row--critical" : ""}`}
                     key={item.id}
                   >
                     <div className="gantt-row__label">
                       <Icon size={17} />
                       <div>
                         <strong>{item.name}</strong>
+                        <small className="gantt-workstream-label">
+                          {[item.phase, item.workstream]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </small>
                         <small>
                           {item.kind} ·{" "}
-                          {userById[item.ownerId]?.name || item.ownerId}
-                          {project.criticalPathIds?.includes(item.id)
-                            ? " · Critical path"
+                          {assignedOwner
+                            ? `Assigned: ${assignedOwner}`
+                            : "Named owner not assigned"}
+                          {item.ownerRole
+                            ? ` · Source role: ${item.ownerRole}`
                             : ""}
+                          {item.plannedInstances > 1
+                            ? ` · ${item.plannedInstances} planned instances`
+                            : ""}
+                          {isCritical ? " · Critical path" : ""}
                         </small>
                         {dependencyNames.length > 0 && (
                           <small className="gantt-dependency-label">
@@ -389,12 +449,12 @@ export function GanttPlan({
                             ? {}
                             : { width: `${position.width}%` }),
                         }}
-                        onClick={() => canEdit && openForm(item)}
-                        aria-disabled={!canEdit}
+                        onClick={() => setInspectingItem(item)}
+                        aria-disabled="false"
                         title={
                           canEdit
                             ? `Edit ${item.name}`
-                            : `View only: ${item.name}`
+                            : `View source-backed detail for ${item.name}`
                         }
                         aria-label={`${item.name}, ${item.status}, ${item.progress}% complete`}
                       >
@@ -457,11 +517,158 @@ export function GanttPlan({
             <span>
               {project.planBaseline
                 ? `Baseline v${project.planBaseline.version} · ${formatDate(project.planBaseline.createdAt)}${largestDelay ? ` · largest delay +${largestDelay} days` : " · no schedule delay"}`
-                : "No baseline recorded"}
+                : "No baseline recorded · critical path not calculated"}
             </span>
           </div>
         </footer>
       </section>
+
+      {undatedItems.length > 0 && (
+        <section className="gantt-undated" aria-label="Schedule input needed">
+          <header>
+            <div>
+              <h2>Schedule input needed</h2>
+              <p>
+                These activities are source-backed, but the documents do not
+                contain safe delivery dates. No timeline bar has been invented.
+              </p>
+            </div>
+            <StatusBadge tone="warning">
+              {undatedItems.length} awaiting dates
+            </StatusBadge>
+          </header>
+          <div className="gantt-undated__list">
+            {undatedItems.map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                onClick={() => setInspectingItem(item)}
+              >
+                <span>
+                  <strong>{item.name}</strong>
+                  <small>
+                    {[item.phase, item.workstream, item.ownerRole]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </small>
+                </span>
+                <StatusBadge tone="warning">
+                  {(item.dateBasis || "HUMAN_REQUIRED").replaceAll("_", " ")}
+                </StatusBadge>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <Drawer
+        open={Boolean(inspectingItem)}
+        title={inspectingItem?.name || "Delivery activity"}
+        description="Source-backed delivery detail and planning assumptions"
+        onClose={() => setInspectingItem(null)}
+        footer={
+          canEdit ? (
+            <Button
+              onClick={() => {
+                const item = inspectingItem;
+                setInspectingItem(null);
+                openForm(item);
+              }}
+            >
+              Edit schedule item
+            </Button>
+          ) : null
+        }
+      >
+        <dl className="detail-list gantt-detail-list">
+          <div>
+            <dt>Workstream</dt>
+            <dd>{inspectingItem?.workstream || "Delivery"}</dd>
+          </div>
+          <div>
+            <dt>Assigned owner</dt>
+            <dd>{userById[inspectingItem?.ownerId]?.name || "Not assigned"}</dd>
+          </div>
+          <div>
+            <dt>Source role</dt>
+            <dd>{inspectingItem?.ownerRole || "Not stated"}</dd>
+          </div>
+          <div>
+            <dt>Phase</dt>
+            <dd>{inspectingItem?.phase || "Not classified"}</dd>
+          </div>
+          <div>
+            <dt>Delivery stream</dt>
+            <dd>{inspectingItem?.deliveryStream || "Shared"}</dd>
+          </div>
+          <div>
+            <dt>Pattern</dt>
+            <dd>
+              {inspectingItem?.recurrence || "One-off"}
+              {inspectingItem?.plannedInstances > 1
+                ? ` · ${inspectingItem.plannedInstances} planned instances`
+                : ""}
+            </dd>
+          </div>
+          <div>
+            <dt>Timing evidence</dt>
+            <dd>{inspectingItem?.dateBasis?.replaceAll("_", " ") || "—"}</dd>
+          </div>
+          <div>
+            <dt>Source links</dt>
+            <dd>{inspectingItem?.sourceRefs?.length || 0}</dd>
+          </div>
+        </dl>
+        {inspectingItem?.description && (
+          <section className="gantt-detail-section">
+            <strong>Delivery detail</strong>
+            <p>{inspectingItem.description}</p>
+          </section>
+        )}
+        {inspectingItem?.timingRationale && (
+          <section className="gantt-detail-section">
+            <strong>Why these dates</strong>
+            <p>{inspectingItem.timingRationale}</p>
+          </section>
+        )}
+        {inspectingItem?.dependencyRationale && (
+          <section className="gantt-detail-section">
+            <strong>
+              Dependency rationale ·{" "}
+              {(inspectingItem.dependencyBasis || "NONE").replaceAll("_", " ")}
+            </strong>
+            <p>{inspectingItem.dependencyRationale}</p>
+          </section>
+        )}
+        {[
+          ["Deliverables", inspectingItem?.deliverables],
+          ["KPIs and targets", inspectingItem?.kpis],
+          ["Evidence required", inspectingItem?.evidenceRequirements],
+        ].map(([label, values]) =>
+          values?.length ? (
+            <section className="gantt-detail-section" key={label}>
+              <strong>{label}</strong>
+              <ul>
+                {values.map((value) => (
+                  <li key={value}>{value}</li>
+                ))}
+              </ul>
+            </section>
+          ) : null,
+        )}
+        {inspectingItem?.sourceRefs?.map((source, index) => (
+          <div
+            className="source-reference"
+            key={`${source.excerptHash}-${index}`}
+          >
+            <FileText size={15} />
+            <span>
+              {source.section || source.locatorType}
+              {source.page ? ` · page ${source.page}` : ""}: “{source.excerpt}”
+            </span>
+          </div>
+        ))}
+      </Drawer>
 
       <RecordForm
         open={formOpen}
@@ -473,7 +680,15 @@ export function GanttPlan({
             key: "kind",
             label: "Item type",
             type: "select",
-            options: ["Workstream", "Deliverable", "Milestone"],
+            options: [
+              "Workstream",
+              "Deliverable",
+              "Activity",
+              "Recurring process",
+              "Control",
+              "External dependency",
+              "Milestone",
+            ],
             required: true,
           },
           {

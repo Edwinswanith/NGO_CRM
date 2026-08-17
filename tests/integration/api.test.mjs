@@ -122,6 +122,112 @@ describe("connected MongoDB API", { concurrency: false }, () => {
     await db.collection("auditEvents").deleteMany({ resourceId: id });
   });
 
+  test("allows only the project creator to delete after typing DELETE", async () => {
+    const relatedIds = {
+      task: `task-delete-${Date.now()}`,
+      event: `event-delete-${Date.now()}`,
+    };
+    let projectId;
+    try {
+      const created = await request(app)
+        .post("/api/projects")
+        .set(as("usr-maya"))
+        .send({
+          name: "Creator deletion test",
+          type: "Internal delivery",
+          managerId: "usr-maya",
+          health: "On track",
+          status: "In progress",
+          priority: "Medium",
+          progress: 0,
+        })
+        .expect(201);
+      projectId = created.body.data._id;
+      assert.equal(created.body.data.createdBy, "usr-maya");
+
+      await Promise.all([
+        db.collection("tasks").insertOne({
+          _id: relatedIds.task,
+          projectId,
+          title: "Linked task",
+          archived: false,
+        }),
+        db.collection("events").insertOne({
+          _id: relatedIds.event,
+          projectId,
+          name: "Linked event",
+          archived: false,
+        }),
+      ]);
+
+      const missingConfirmation = await request(app)
+        .delete(`/api/projects/${projectId}`)
+        .set(as("usr-maya"))
+        .send({});
+      assert.equal(missingConfirmation.status, 400);
+      assert.match(missingConfirmation.body.error, /type DELETE/i);
+
+      const wrongConfirmation = await request(app)
+        .delete(`/api/projects/${projectId}`)
+        .set(as("usr-maya"))
+        .send({ confirmation: "delete" });
+      assert.equal(wrongConfirmation.status, 400);
+
+      const anotherUser = await request(app)
+        .delete(`/api/projects/${projectId}`)
+        .set(as("usr-sam"))
+        .send({ confirmation: "DELETE" });
+      assert.equal(anotherUser.status, 403);
+      assert.match(anotherUser.body.error, /created this project/i);
+
+      const deleted = await request(app)
+        .delete(`/api/projects/${projectId}`)
+        .set(as("usr-maya"))
+        .send({ confirmation: "DELETE" })
+        .expect(200);
+      assert.equal(deleted.body.data._id, projectId);
+      assert.equal(deleted.body.data.archivedBy, "usr-maya");
+
+      await request(app)
+        .get(`/api/projects/${projectId}`)
+        .set(as("usr-maya"))
+        .expect(404);
+      assert.equal(
+        await db.collection("tasks").countDocuments({
+          _id: relatedIds.task,
+          archived: true,
+          archivedBy: "usr-maya",
+        }),
+        1,
+      );
+      assert.equal(
+        await db.collection("events").countDocuments({
+          _id: relatedIds.event,
+          archived: true,
+          archivedBy: "usr-maya",
+        }),
+        1,
+      );
+      assert.equal(
+        await db.collection("auditEvents").countDocuments({
+          resourceId: projectId,
+          action: "project.deleted",
+          actorId: "usr-maya",
+        }),
+        1,
+      );
+    } finally {
+      if (projectId) {
+        await db.collection("projects").deleteOne({ _id: projectId });
+        await db.collection("auditEvents").deleteMany({
+          resourceId: { $in: [projectId, relatedIds.task, relatedIds.event] },
+        });
+      }
+      await db.collection("tasks").deleteOne({ _id: relatedIds.task });
+      await db.collection("events").deleteOne({ _id: relatedIds.event });
+    }
+  });
+
   test("requires every newly created event to reference an existing project", async () => {
     const marker = `Project linked event ${Date.now()}`;
     const eventInput = {

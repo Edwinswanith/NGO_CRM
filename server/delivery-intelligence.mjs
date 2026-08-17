@@ -57,6 +57,40 @@ export function calculateCriticalPath(items = []) {
   );
 }
 
+export function getCriticalPathProjection(items = [], baseline = null) {
+  if (!baseline) return { status: "NOT_BASELINED", ids: [] };
+  const ids = new Set(items.map((item) => item.id || item._id).filter(Boolean));
+  const complete =
+    items.length > 0 &&
+    items.every(
+      (item) =>
+        (item.id || item._id) &&
+        item.startDate &&
+        item.endDate &&
+        !Number.isNaN(new Date(item.startDate).valueOf()) &&
+        !Number.isNaN(new Date(item.endDate).valueOf()) &&
+        (item.dependencyIds || []).every((dependencyId) =>
+          ids.has(dependencyId),
+        ),
+    );
+  if (!complete) return { status: "INCOMPLETE_SCHEDULE", ids: [] };
+  return { status: "CALCULATED", ids: calculateCriticalPath(items) };
+}
+
+export function normalizePlanOwnership(item, project = {}) {
+  const legacyManagerFallback =
+    item?.contractId &&
+    !item.ownerAssignmentBasis &&
+    item.ownerId &&
+    item.ownerId === project.managerId;
+  if (!legacyManagerFallback) return item;
+  return {
+    ...item,
+    ownerId: null,
+    ownerAssignmentBasis: "LEGACY_AUTO_REMOVED",
+  };
+}
+
 export function buildReschedulePreview(items = [], request) {
   const original = items.find(
     (item) => (item.id || item._id) === request.itemId,

@@ -34,6 +34,117 @@ const taskBoardStatuses = new Set([
   "Completed",
 ]);
 
+const projectLinkedCollections = [
+  "contractObligations",
+  "eventAttendanceSummaries",
+  "eventCommitments",
+  "eventParticipants",
+  "events",
+  "evidence",
+  "exportJobs",
+  "financialSummaries",
+  "outreachImportJobs",
+  "outputs",
+  "projectCompanies",
+  "projectContacts",
+  "projectInteractions",
+  "projectPlanItems",
+  "reports",
+  "supportActivities",
+  "tasks",
+  "workbookDefinitions",
+];
+
+async function archiveProjectHierarchy(db, project, actor) {
+  const session = db.client.startSession();
+  const archivedAt = new Date();
+  const archivedCounts = {};
+  let archivedProject;
+  try {
+    await session.withTransaction(async () => {
+      archivedProject = await db.collection("projects").findOneAndUpdate(
+        {
+          _id: project._id,
+          createdBy: actor._id,
+          archived: { $ne: true },
+        },
+        {
+          $set: {
+            archived: true,
+            archivedAt,
+            archivedBy: actor._id,
+            deletedAt: archivedAt,
+            deletedBy: actor._id,
+            updatedAt: archivedAt,
+            updatedBy: actor._id,
+          },
+        },
+        { returnDocument: "after", session },
+      );
+      if (!archivedProject) {
+        const error = new Error(
+          "The project changed before it could be deleted; reload and try again",
+        );
+        error.status = 409;
+        throw error;
+      }
+
+      const eventIds = await db
+        .collection("events")
+        .find({ projectId: project._id }, { projection: { _id: 1 }, session })
+        .map((record) => record._id)
+        .toArray();
+      const reportIds = await db
+        .collection("reports")
+        .find({ projectId: project._id }, { projection: { _id: 1 }, session })
+        .map((record) => record._id)
+        .toArray();
+      const linkedArchive = {
+        archived: true,
+        archivedAt,
+        archivedBy: actor._id,
+        updatedAt: archivedAt,
+        updatedBy: actor._id,
+      };
+      for (const collectionName of projectLinkedCollections) {
+        const result = await db
+          .collection(collectionName)
+          .updateMany(
+            { projectId: project._id, archived: { $ne: true } },
+            { $set: linkedArchive },
+            { session },
+          );
+        archivedCounts[collectionName] = result.modifiedCount;
+      }
+
+      const assetOwnerIds = [project._id, ...eventIds, ...reportIds];
+      const assets = await db.collection("assets").updateMany(
+        {
+          ownerId: { $in: assetOwnerIds },
+          archived: { $ne: true },
+        },
+        { $set: linkedArchive },
+        { session },
+      );
+      archivedCounts.assets = assets.modifiedCount;
+
+      await recordAudit(
+        db,
+        actor,
+        "project.deleted",
+        "projects",
+        project._id,
+        "Project deleted by its creator",
+        { confirmationVerified: true, archivedCounts },
+        { session },
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
+  return archivedProject;
+}
+
 function planDerivedFields(items = []) {
   const deliveryItems = items.filter((item) => item.kind !== "Milestone");
   const progress = deliveryItems.length
@@ -503,6 +614,32 @@ export function createApiRouter(db) {
     if (!resourceNames.includes(resource) || resourceCatalog[resource].readOnly)
       return res.status(404).json({ error: "Unknown or read-only resource" });
     const actor = await actorFrom(req, db);
+    if (resource === "projects") {
+      if (req.body?.confirmation !== "DELETE")
+        return res
+          .status(400)
+          .json({ error: "Type DELETE exactly to confirm project deletion" });
+      const project = await db.collection("projects").findOne({
+        _id: id,
+        archived: { $ne: true },
+      });
+      if (!project) return res.status(404).json({ error: "Project not found" });
+      if (!project.createdBy)
+        return res.status(409).json({
+          error:
+            "This project's creator is not recorded, so it cannot be deleted",
+        });
+      if (project.createdBy !== actor._id)
+        return res.status(403).json({
+          error: "Only the person who created this project can delete it",
+        });
+      try {
+        const result = await archiveProjectHierarchy(db, project, actor);
+        return res.json({ data: result });
+      } catch (error) {
+        return res.status(error.status || 500).json({ error: error.message });
+      }
+    }
     if (!can(actor.role, "write", resource))
       return res.status(403).json({ error: "Not permitted" });
     const result = await db.collection(resource).findOneAndUpdate(

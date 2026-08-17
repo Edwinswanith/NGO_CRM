@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
+import {
+  geminiModelFor,
+  geminiStructuredConfig,
+} from "./gemini-model-config.mjs";
 
 export const REPORT_NARRATIVE_PROMPT_VERSION = "report-claims-v1";
 
@@ -31,8 +35,7 @@ export async function generateReportNarratives(db, report, snapshot) {
   };
   const model =
     process.env.GEMINI_REPORT_MODEL ||
-    process.env.GEMINI_REVIEW_MODEL ||
-    "gemini-2.5-pro";
+    geminiModelFor("review");
   const factPack = snapshot.facts.map((fact) => ({
     key: fact.key,
     label: fact.label,
@@ -45,11 +48,13 @@ export async function generateReportNarratives(db, report, snapshot) {
   const response = await ai.models.generateContent({
     model,
     contents: prompt,
-    config: {
-      temperature: 0,
-      responseMimeType: "application/json",
-      responseJsonSchema: schema,
-    },
+    config: geminiStructuredConfig({
+      schema,
+      maxOutputTokens: Number(
+        process.env.GEMINI_REPORT_MAX_OUTPUT_TOKENS || 8192,
+      ),
+      thinkingLevel: "low",
+    }),
   });
   const parsed = JSON.parse(response.text);
   const byKey = new Map();

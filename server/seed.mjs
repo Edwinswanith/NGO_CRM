@@ -97,6 +97,9 @@ export async function seedDatabase(db) {
       db
         .collection("extractionProposals")
         .createIndex({ importId: 1 }, { unique: true }),
+      db
+        .collection("contractProjectSpecs")
+        .createIndex({ importId: 1, proposalVersion: 1 }, { unique: true }),
       db.collection("contracts").createIndex({ importId: 1 }, { unique: true }),
       db
         .collection("contracts")

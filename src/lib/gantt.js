@@ -42,8 +42,9 @@ export function getTimelineWindow(project, today = DEMO_TODAY) {
 
 export function buildTimelineTicks(start, end) {
   const span = Math.max(1, daysBetween(start, end));
+  const interval = span > 180 ? 30 : span > 100 ? 14 : 7;
   const ticks = [];
-  for (let offset = 0; offset <= span; offset += 7) {
+  for (let offset = 0; offset <= span; offset += interval) {
     const value = addDays(start, offset);
     ticks.push({
       value,
@@ -74,6 +75,7 @@ export function buildTimelineTicks(start, end) {
 }
 
 export function positionPlanItem(item, start, end) {
+  if (!hasPlanDates(item)) return null;
   const span = Math.max(1, daysBetween(start, end));
   const rawStart = daysBetween(start, item.startDate);
   const rawEnd = daysBetween(start, item.endDate || item.startDate);
@@ -89,6 +91,10 @@ export function positionPlanItem(item, start, end) {
     clippedStart: rawStart < 0,
     clippedEnd: rawEnd > span,
   };
+}
+
+export function hasPlanDates(item) {
+  return Boolean(isoDate(item?.startDate) && isoDate(item?.endDate || item?.startDate));
 }
 
 export function getPlanStats(items = []) {

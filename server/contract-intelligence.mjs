@@ -1,4 +1,11 @@
 import { randomUUID } from "node:crypto";
+import {
+  hasExtractedFinanceTerms,
+  planItemRequiresReview,
+  requiresContractSource,
+} from "../src/lib/contract-review.js";
+
+export { planItemRequiresReview };
 
 const documentAuthority = {
   EXECUTED_CONTRACT: 100,
@@ -37,6 +44,17 @@ const requiredOperationalFields = [
   "managerId",
   "reportingToId",
 ];
+
+export function relevantValidationIssues(proposal, validationIssues = []) {
+  return validationIssues.filter(
+    (issue) =>
+      !(
+        issue.code === "MISSING_SOURCE_REFERENCE" &&
+        issue.path === "finance" &&
+        !hasExtractedFinanceTerms(proposal?.finance)
+      ),
+  );
+}
 
 export function orderDocumentPackage(documents = []) {
   return [...documents].sort(
@@ -98,13 +116,314 @@ function normalizeObligation(obligation) {
   };
 }
 
+function normalizedPlanKey(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "")
+    .slice(0, 80);
+}
+
+function mergeUnique(values = []) {
+  return [
+    ...new Set(values.map((value) => String(value).trim()).filter(Boolean)),
+  ];
+}
+
+const operationalKind = Object.freeze({
+  ACTIVITY: "Activity",
+  DELIVERABLE: "Deliverable",
+  MILESTONE: "Milestone",
+  DEADLINE: "Milestone",
+  RECURRING_PROCESS: "Recurring process",
+  CONTROL: "Control",
+  EXTERNAL_DEPENDENCY: "External dependency",
+});
+
+function repeatedCommitment(activity) {
+  const citedText = (activity.sourceRefs || [])
+    .map((reference) => reference.excerpt || "")
+    .join(" ");
+  const context = `${activity.title || ""} ${activity.description || ""} ${citedText}`;
+  const explicit = Number(activity.plannedInstances);
+  if (Number.isFinite(explicit) && explicit > 1) {
+    const inferredPattern = /peer\s*network/i.test(context)
+      ? `${Math.floor(explicit)} sessions`
+      : /accelerator/i.test(context)
+        ? `${Math.floor(explicit)} cohorts`
+        : null;
+    return {
+      plannedInstances: Math.floor(explicit),
+      recurrence: activity.recurrence || inferredPattern,
+    };
+  }
+
+  const peerSessions =
+    /peer\s*network/i.test(context) &&
+    context.match(
+      /(?:sessions?[^\d]{0,20})?(?:\d+(?:\.\d+)?\s*hours?\s*[x×]\s*(\d+)|\b(\d+)\s+sessions?\b)/i,
+    );
+  if (peerSessions)
+    return {
+      plannedInstances: Number(peerSessions[1] || peerSessions[2]),
+      recurrence: `${peerSessions[1] || peerSessions[2]} sessions`,
+    };
+
+  const accelerators =
+    /accelerator/i.test(context) &&
+    context.match(/\b(\d+)\s+accelerator(?:s|\s+programmes?)?\b/i);
+  if (accelerators)
+    return {
+      plannedInstances: Number(accelerators[1]),
+      recurrence: `${accelerators[1]} cohorts`,
+    };
+  return {
+    plannedInstances:
+      activity.plannedInstances == null
+        ? null
+        : Math.max(1, Number(activity.plannedInstances) || 1),
+    recurrence: activity.recurrence || null,
+  };
+}
+
+function normalizeOperationalActivities(activities, project) {
+  const merged = new Map();
+  for (const candidate of activities || []) {
+    if (candidate.planDisposition === "EXCLUDE_APPLICATION_ADMIN") continue;
+    if (
+      candidate.sourceRefs?.length &&
+      candidate.sourceRefs.every(
+        (reference) => reference.contextType === "STAFFING_ROLES",
+      )
+    )
+      continue;
+    const title = String(candidate.title || "").trim();
+    const workstream = String(candidate.workstream || "Delivery").trim();
+    if (!title) continue;
+    if (
+      /\b(?:application submission|equal opportunit|publicity|publication consent|promotional activit|acknowledg(?:e)?ment of funding|retain|retention|audit access|notice of audit|cooperation for audit|costs? for audit|copies? of reports?|relevant legislation|compliance monitoring|data protection|data management|information sharing|information security|secure storage|freedom of information|electronic files?|password management|subsidy control|public contracts regulations|procurement|environmental policy|recycled products?|ensure robust processes)\b|(?:retain|keep)\b[^.]{0,80}\b(?:financial\s+)?(?:records|accounts)\b|\bfinancial records\b[^.]{0,80}\b(?:7 years?|audit)\b|\brecords\b[^.]{0,80}\bavailable\b[^.]{0,40}\baudit\b|\b(?:protect|destroy|dispose)\b[^.]{0,80}\b(?:files?|data|records)\b/i.test(
+        `${title} ${workstream}`,
+      )
+    )
+      continue;
+    const identity = `${normalizedPlanKey(workstream)}:${normalizedPlanKey(title)}`;
+    const current = merged.get(identity);
+    if (!current) {
+      merged.set(identity, {
+        ...candidate,
+        title,
+        workstream,
+        activityKey:
+          normalizedPlanKey(candidate.activityKey) || normalizedPlanKey(title),
+        sourceRefs: candidate.sourceRefs || [],
+        dependsOnKeys: candidate.dependsOnKeys || [],
+        deliverables: candidate.deliverables || [],
+        kpis: candidate.kpis || [],
+        evidenceRequirements: candidate.evidenceRequirements || [],
+      });
+      continue;
+    }
+    current.sourceRefs = [
+      ...new Map(
+        [...current.sourceRefs, ...(candidate.sourceRefs || [])].map((ref) => [
+          `${ref.sourceUnitId || ""}:${ref.excerptHash || ref.excerpt || ""}`,
+          ref,
+        ]),
+      ).values(),
+    ];
+    for (const key of [
+      "dependsOnKeys",
+      "deliverables",
+      "kpis",
+      "evidenceRequirements",
+    ])
+      current[key] = mergeUnique([
+        ...(current[key] || []),
+        ...(candidate[key] || []),
+      ]);
+    for (const key of [
+      "description",
+      "ownerRole",
+      "phase",
+      "deliveryStream",
+      "recurrence",
+      "dependencyBasis",
+      "dependencyRationale",
+      "startDate",
+      "endDate",
+      "timingRationale",
+    ])
+      if (!current[key] && candidate[key]) current[key] = candidate[key];
+    current.confidence = Math.max(
+      Number(current.confidence || 0),
+      Number(candidate.confidence || 0),
+    );
+  }
+
+  const rows = [...merged.values()].map((activity) => {
+    let timingBasis = activity.timingBasis || "HUMAN_REQUIRED";
+    if (timingBasis === "PROPOSED_WINDOW") timingBasis = "HUMAN_REQUIRED";
+    let startDate = activity.startDate || null;
+    let endDate = activity.endDate || startDate;
+    if (timingBasis === "HUMAN_REQUIRED") {
+      startDate = null;
+      endDate = null;
+    }
+    if (timingBasis === "EXACT_DATE" && !startDate && endDate)
+      startDate = endDate;
+    if (timingBasis === "EXACT_DATE" && startDate && !endDate)
+      endDate = startDate;
+    const repetition = repeatedCommitment(activity);
+    return {
+      id: idFor("plan"),
+      activityKey: activity.activityKey,
+      planDisposition: activity.planDisposition || "INCLUDE",
+      name: activity.title,
+      description: activity.description || "",
+      kind:
+        repetition.plannedInstances > 1 && activity.kind === "ACTIVITY"
+          ? "Recurring process"
+          : operationalKind[activity.kind] || "Activity",
+      workstream: activity.workstream,
+      phase: activity.phase || null,
+      deliveryStream: activity.deliveryStream || null,
+      ownerId: null,
+      ownerRole: activity.ownerRole || null,
+      plannedInstances: repetition.plannedInstances,
+      recurrence: repetition.recurrence,
+      conditional: Boolean(activity.conditional),
+      startDate,
+      endDate,
+      status: "Planned",
+      progress: 0,
+      layer: "OPERATIONAL_DELIVERY",
+      assertionType:
+        timingBasis === "EXACT_DATE" ? "EXPLICIT" : "PLANNING_ASSUMPTION",
+      dependencyIds: [],
+      dependencyBasis:
+        activity.dependencyBasis ||
+        (activity.dependsOnKeys?.length ? "PLANNING_ASSUMPTION" : "NONE"),
+      dependencyRationale: activity.dependencyRationale || "",
+      dependencyKeys: mergeUnique(activity.dependsOnKeys || []).map(
+        normalizedPlanKey,
+      ),
+      reportable: true,
+      obligationId: null,
+      linkedRecordType: null,
+      linkedRecordId: null,
+      dateBasis:
+        timingBasis === "EXACT_DATE"
+          ? "EXACT"
+          : timingBasis === "SOURCE_RELATIVE"
+            ? "SOURCE_RELATIVE"
+            : timingBasis === "PROPOSED_WINDOW"
+              ? "PROPOSED_WINDOW"
+              : "HUMAN_REQUIRED",
+      timingRationale: activity.timingRationale || "",
+      planningConfidence: Number(activity.confidence || 0),
+      deliverables: mergeUnique(activity.deliverables || []),
+      kpis: mergeUnique(activity.kpis || []),
+      evidenceRequirements: mergeUnique(activity.evidenceRequirements || []),
+      sourceRefs: activity.sourceRefs || [],
+      reviewStatus: ["PROPOSED_WINDOW", "HUMAN_REQUIRED"].includes(timingBasis)
+        ? "REVIEW_REQUIRED"
+        : timingBasis === "SOURCE_RELATIVE"
+          ? "REVIEW_REQUIRED"
+          : "NOT_REQUIRED",
+      weight: 1,
+    };
+  });
+  const byKey = new Map(rows.map((row) => [row.activityKey, row.id]));
+  const resolved = rows.map(({ dependencyKeys, ...row }) => ({
+    ...row,
+    dependencyIds: mergeUnique(dependencyKeys)
+      .map((key) => byKey.get(key))
+      .filter((id) => id && id !== row.id),
+  }));
+  return resolved;
+}
+
+export function confirmDatedPlanItems(
+  planItems = [],
+  actor,
+  reviewedAt = new Date(),
+) {
+  let confirmedCount = 0;
+  const confirmed = planItems.map((item) => {
+    if (
+      item.reviewStatus === "REVIEW_REQUIRED" &&
+      item.startDate &&
+      item.endDate
+    ) {
+      confirmedCount += 1;
+      return {
+        ...item,
+        dateBasis: "USER_CONFIRMED",
+        reviewStatus: "CONFIRMED",
+        reviewNote: `Bulk-confirmed by ${actor.name}`,
+        reviewedAt,
+        reviewedBy: actor._id,
+      };
+    }
+    return item;
+  });
+  return { planItems: confirmed, confirmedCount };
+}
+
+export function acceptAllPlanItems(
+  planItems = [],
+  actor,
+  reviewedAt = new Date(),
+) {
+  let acceptedCount = 0;
+  let assignedCount = 0;
+  let confirmedCount = 0;
+  let unresolvedCount = 0;
+  const accepted = planItems.map((item) => {
+    if (item.reviewStatus === "EXCLUDED") return item;
+    acceptedCount += 1;
+    const ownerId = item.ownerId || actor._id;
+    if (!item.ownerId) assignedCount += 1;
+    const requiresReview = planItemRequiresReview(item);
+    const canConfirm = requiresReview && item.startDate && item.endDate;
+    if (canConfirm) confirmedCount += 1;
+    if (requiresReview && !canConfirm) unresolvedCount += 1;
+    return {
+      ...item,
+      ownerId,
+      ...(canConfirm
+        ? {
+            dateBasis:
+              item.dateBasis === "EXACT" ? "EXACT" : "USER_CONFIRMED",
+            reviewStatus: "CONFIRMED",
+          }
+        : {}),
+      reviewNote:
+        item.reviewNote || `Accepted in bulk by ${actor.name || actor._id}`,
+      reviewedAt,
+      reviewedBy: actor._id,
+    };
+  });
+  return {
+    planItems: accepted,
+    acceptedCount,
+    assignedCount,
+    confirmedCount,
+    unresolvedCount,
+  };
+}
+
 export function buildContractProposal(input = {}) {
   const project = input.project || {};
   const obligations = (input.obligations || []).map(normalizeObligation);
   const projectSourceRefs = input.projectSourceRefs || [];
   const eventCommitments = [];
   const events = [];
-  const planItems = [];
+  const hasOperationalPlan = Array.isArray(input.operationalActivities);
+  const planItems = hasOperationalPlan
+    ? normalizeOperationalActivities(input.operationalActivities, project)
+    : [];
 
   for (const obligation of obligations) {
     if (obligation.type === "EVENT") {
@@ -124,26 +443,29 @@ export function buildContractProposal(input = {}) {
         sourceRefs: obligation.sourceRefs,
         status: "Proposed",
       });
-      planItems.push({
-        id: idFor("plan"),
-        name: obligation.title,
-        kind: "Workstream",
-        workstream: "Event delivery",
-        ownerId: project.managerId || null,
-        startDate: obligation.startDate || project.startDate || null,
-        endDate: obligation.endDate || project.endDate || null,
-        status: "Planned",
-        progress: 0,
-        dependencyIds: [],
-        reportable: true,
-        obligationId: obligation.id,
-        linkedRecordType: "eventCommitment",
-        linkedRecordId: commitmentId,
-        dateBasis:
-          obligation.startDate || obligation.endDate ? "EXACT" : "ESTIMATED",
-        sourceRefs: obligation.sourceRefs,
-        weight: 1,
-      });
+      if (!hasOperationalPlan)
+        planItems.push({
+          id: idFor("plan"),
+          name: obligation.title,
+          kind: "Workstream",
+          workstream: "Event delivery",
+          ownerId: null,
+          ownerRole: null,
+          startDate: obligation.startDate || project.startDate || null,
+          endDate: obligation.endDate || project.endDate || null,
+          status: "Planned",
+          progress: 0,
+          dependencyIds: [],
+          reportable: true,
+          obligationId: obligation.id,
+          linkedRecordType: "eventCommitment",
+          linkedRecordId: commitmentId,
+          dateBasis:
+            obligation.startDate || obligation.endDate ? "EXACT" : "ESTIMATED",
+          sourceRefs: obligation.sourceRefs,
+          reviewStatus: "NOT_REQUIRED",
+          weight: 1,
+        });
       for (const scheduled of obligation.scheduledEvents || []) {
         if (!scheduled.startDate) continue;
         const eventId = scheduled.id || idFor("event");
@@ -163,7 +485,7 @@ export function buildContractProposal(input = {}) {
           name: scheduled.name || obligation.title,
           kind: "Milestone",
           workstream: "Event delivery",
-          ownerId: project.managerId || null,
+          ownerId: null,
           startDate: scheduled.startDate,
           endDate: scheduled.endDate || scheduled.startDate,
           status: "Planned",
@@ -175,16 +497,17 @@ export function buildContractProposal(input = {}) {
           linkedRecordId: eventId,
           dateBasis: "EXACT",
           sourceRefs: scheduled.sourceRefs || obligation.sourceRefs,
+          reviewStatus: "NOT_REQUIRED",
           weight: 1,
         });
       }
-    } else {
+    } else if (!hasOperationalPlan) {
       planItems.push({
         id: idFor("plan"),
         name: obligation.title,
         kind: obligation.type === "MILESTONE" ? "Milestone" : "Deliverable",
         workstream: obligation.type.replaceAll("_", " "),
-        ownerId: project.managerId || null,
+        ownerId: null,
         startDate: obligation.startDate || project.startDate || null,
         endDate: obligation.endDate || project.endDate || null,
         status: "Planned",
@@ -197,6 +520,7 @@ export function buildContractProposal(input = {}) {
         dateBasis:
           obligation.startDate || obligation.endDate ? "EXACT" : "ESTIMATED",
         sourceRefs: obligation.sourceRefs,
+        reviewStatus: "NOT_REQUIRED",
         weight: 1,
       });
     }
@@ -278,7 +602,7 @@ export function applyProposalCorrection(
 
 export function getApprovalBlockers(proposal, stage, validationIssues = []) {
   if (!proposal) return ["The extraction proposal is not available"];
-  const blockers = validationIssues
+  const blockers = relevantValidationIssues(proposal, validationIssues)
     .filter((issue) => issue.severity === "BLOCKER")
     .map((issue) => `Resolve extraction issue: ${issue.code}`);
   if (stage === "operational") {
@@ -296,6 +620,11 @@ export function getApprovalBlockers(proposal, stage, validationIssues = []) {
     const end = proposal.project?.endDate?.value;
     if (start && end && new Date(end) < new Date(start))
       blockers.push("Project end date cannot be before the start date");
+    for (const item of proposal.planItems || []) {
+      if (item.reviewStatus === "EXCLUDED") continue;
+      if (planItemRequiresReview(item))
+        blockers.push(`Confirm proposed plan item: ${item.name}`);
+    }
   }
   if (stage === "impact") {
     if (!proposal.coverage?.length)
@@ -305,28 +634,80 @@ export function getApprovalBlockers(proposal, stage, validationIssues = []) {
         blockers.push(
           `Resolve coverage item: ${row.clause || "Unnamed clause"}`,
         );
-      if (row.status === "EXTRACTED" && !row.sourceRefs?.length)
+      if (
+        row.status === "EXTRACTED" &&
+        requiresContractSource(row) &&
+        !row.sourceRefs?.length
+      )
         blockers.push(
           `Link a source to coverage item: ${row.clause || "Unnamed clause"}`,
         );
     }
     for (const obligation of proposal.obligations || []) {
-      if (!obligation.sourceRefs?.length)
+      if (
+        requiresContractSource(obligation) &&
+        !obligation.sourceRefs?.length
+      )
         blockers.push(`Link a source to obligation: ${obligation.title}`);
     }
     for (const output of proposal.outputs || []) {
-      if (!output.sourceRefs?.length)
+      if (requiresContractSource(output) && !output.sourceRefs?.length)
         blockers.push(`Link a source to output: ${output.name || output.code}`);
     }
-    const hasFinanceTerms = [
-      proposal.finance?.contractValue,
-      proposal.finance?.approvedBudget,
-      proposal.finance?.matchFunding,
-    ].some((value) => value !== null && value !== undefined && value !== "");
-    if (hasFinanceTerms && !proposal.finance.sourceRefs?.length)
+    if (
+      hasExtractedFinanceTerms(proposal.finance) &&
+      requiresContractSource(proposal.finance) &&
+      !proposal.finance.sourceRefs?.length
+    )
       blockers.push("Link a source to the proposed finance terms");
   }
   return blockers;
+}
+
+export function approveImportAsOwner(importRecord, input) {
+  if (Number(importRecord.version) !== Number(input.expectedVersion))
+    throw new Error("The proposal changed; reload before approving");
+  if (!["PM_REVIEW", "IMPACT_REVIEW"].includes(importRecord.state))
+    throw new Error("The import is not awaiting owner approval");
+
+  const ownerId = importRecord.ownerId || importRecord.createdBy;
+  if (!ownerId)
+    throw new Error("The contract owner is not recorded for this import");
+  if (input.actor?._id !== ownerId)
+    throw new Error("Only the contract owner can approve and create the project");
+
+  const approvedAt = new Date();
+  const ownerApproval = {
+    actorId: input.actor._id,
+    version: importRecord.version,
+    approvedAt,
+    mode: "OWNER_LED",
+    reviewScopes: ["operational", "impact"],
+  };
+  const approvals = {
+    ...(importRecord.approvals || {}),
+    owner: ownerApproval,
+    operational: {
+      actorId: input.actor._id,
+      version: importRecord.version,
+      approvedAt,
+      mode: "OWNER_LED",
+    },
+    impact: {
+      actorId: input.actor._id,
+      version: importRecord.version,
+      approvedAt,
+      mode: "OWNER_LED",
+    },
+  };
+
+  return {
+    ...importRecord,
+    ownerId,
+    reviewMode: "OWNER_LED",
+    approvals,
+    state: "APPROVED",
+  };
 }
 
 export function approveImportStage(importRecord, input) {

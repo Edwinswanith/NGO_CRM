@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   applyProposalCorrection,
+  acceptAllPlanItems,
+  approveImportAsOwner,
   approveImportStage,
   buildCompositeConfidence,
   buildContractProposal,
+  confirmDatedPlanItems,
   getApprovalBlockers,
+  planItemRequiresReview,
   orderDocumentPackage,
 } from "../../server/contract-intelligence.mjs";
 import { validateProductionEnvironment } from "../../server/environment.mjs";
@@ -203,6 +207,124 @@ describe("contract intelligence safeguards", () => {
     ).toMatchObject({ kind: "Milestone", dateBasis: "EXACT" });
   });
 
+  it("keeps compliance obligations out of a source-backed operational plan", () => {
+    const proposal = buildContractProposal({
+      project: {
+        name: "Supporting Local Businesses",
+        startDate: "2025-04-01",
+        endDate: "2026-03-31",
+        managerId: "usr-maya",
+      },
+      obligations: [
+        {
+          type: "COMPLIANCE",
+          title: "Compliance with relevant legislation",
+          sourceRefs: [sourceRef],
+        },
+      ],
+      operationalActivities: [
+        {
+          activityKey: "retain-financial-records",
+          title: "Keep financial records and accounts for 7 years",
+          workstream: "Governance",
+          description: "Make the records available for audit.",
+          kind: "RECURRING_PROCESS",
+          timingBasis: "PROPOSED_WINDOW",
+          startDate: "2025-04-01",
+          endDate: "2033-03-31",
+          sourceRefs: [sourceRef],
+        },
+        {
+          activityKey: "beneficiary-diagnostic",
+          title: "Complete beneficiary diagnostic",
+          workstream: "Business diagnostic",
+          description: "Assess each business and route it to suitable support.",
+          kind: "ACTIVITY",
+          ownerRole: "Innovation Adviser",
+          startDate: "2025-04-01",
+          endDate: "2025-06-30",
+          timingBasis: "PROPOSED_WINDOW",
+          timingRationale:
+            "The source places diagnostics before tailored support; dates are a planning proposal.",
+          dependsOnKeys: [],
+          deliverables: ["Completed diagnostic"],
+          kpis: [],
+          evidenceRequirements: ["Enrolment form", "CRM record"],
+          confidence: 0.88,
+          sourceRefs: [sourceRef],
+        },
+      ],
+    });
+
+    expect(proposal.obligations[0].title).toMatch(/legislation/i);
+    expect(proposal.planItems).toHaveLength(1);
+    expect(proposal.planItems[0]).toMatchObject({
+      name: "Complete beneficiary diagnostic",
+      workstream: "Business diagnostic",
+      ownerRole: "Innovation Adviser",
+      dateBasis: "HUMAN_REQUIRED",
+      reviewStatus: "REVIEW_REQUIRED",
+    });
+  });
+
+  it("resolves operational dependencies by activity key", () => {
+    const proposal = buildContractProposal({
+      project: { managerId: "usr-maya" },
+      operationalActivities: [
+        {
+          activityKey: "mobilise",
+          title: "Mobilise delivery team",
+          workstream: "Mobilisation",
+          kind: "ACTIVITY",
+          timingBasis: "EXACT_DATE",
+          startDate: "2025-04-01",
+          endDate: "2025-04-07",
+          sourceRefs: [sourceRef],
+        },
+        {
+          activityKey: "onboard",
+          title: "Onboard beneficiaries",
+          workstream: "Recruitment",
+          kind: "ACTIVITY",
+          timingBasis: "SOURCE_RELATIVE",
+          startDate: "2025-04-08",
+          endDate: "2025-05-31",
+          dependsOnKeys: ["mobilise"],
+          sourceRefs: [sourceRef],
+        },
+      ],
+    });
+    expect(proposal.planItems[1].dependencyIds).toEqual([
+      proposal.planItems[0].id,
+    ]);
+  });
+
+  it("does not turn model-supplied dates into a bar when timing needs human input", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "business-support",
+          title: "Deliver business support",
+          workstream: "Delivery",
+          kind: "ACTIVITY",
+          timingBasis: "HUMAN_REQUIRED",
+          startDate: "2025-04-01",
+          endDate: "2026-03-31",
+          timingRationale: "The source does not state delivery dates.",
+          sourceRefs: [sourceRef],
+        },
+      ],
+    });
+
+    expect(proposal.planItems[0]).toMatchObject({
+      startDate: null,
+      endDate: null,
+      dateBasis: "HUMAN_REQUIRED",
+      reviewStatus: "REVIEW_REQUIRED",
+    });
+  });
+
   it("requires current-version approvals from two different people", () => {
     const base = {
       state: "PM_REVIEW",
@@ -228,6 +350,50 @@ describe("contract intelligence safeguards", () => {
       expectedVersion: 3,
     });
     expect(approved.state).toBe("APPROVED");
+  });
+
+  it("lets the accountable contract owner approve both review scopes in one decision", () => {
+    const approved = approveImportAsOwner(
+      {
+        state: "PM_REVIEW",
+        version: 5,
+        ownerId: "usr-maya",
+        createdBy: "usr-maya",
+        approvals: {},
+      },
+      {
+        actor: { _id: "usr-maya", role: "programme_manager" },
+        expectedVersion: 5,
+      },
+    );
+
+    expect(approved.state).toBe("APPROVED");
+    expect(approved.reviewMode).toBe("OWNER_LED");
+    expect(approved.approvals.owner).toMatchObject({
+      actorId: "usr-maya",
+      version: 5,
+      reviewScopes: ["operational", "impact"],
+    });
+    expect(approved.approvals.operational.actorId).toBe("usr-maya");
+    expect(approved.approvals.impact.actorId).toBe("usr-maya");
+  });
+
+  it("does not let another user use the owner approval decision", () => {
+    expect(() =>
+      approveImportAsOwner(
+        {
+          state: "PM_REVIEW",
+          version: 5,
+          ownerId: "usr-maya",
+          createdBy: "usr-maya",
+          approvals: {},
+        },
+        {
+          actor: { _id: "usr-hannah", role: "impact_officer" },
+          expectedVersion: 5,
+        },
+      ),
+    ).toThrow(/contract owner/i);
   });
 
   it("requires an auditable reason when an administrator performs both approvals", () => {
@@ -353,5 +519,392 @@ describe("contract intelligence safeguards", () => {
         "impact",
       ),
     ).toContain("Link a source to the proposed finance terms");
+  });
+
+  it("ignores a persisted finance citation blocker when no finance term exists", () => {
+    const proposal = {
+      project: {},
+      planItems: [],
+      coverage: [],
+      obligations: [],
+      outputs: [],
+      finance: {
+        currency: "£",
+        contractValue: null,
+        approvedBudget: null,
+        matchFunding: null,
+        sourceRefs: [],
+      },
+    };
+    const staleIssue = {
+      code: "MISSING_SOURCE_REFERENCE",
+      severity: "BLOCKER",
+      path: "finance",
+    };
+
+    expect(
+      getApprovalBlockers(proposal, "operational", [staleIssue]),
+    ).not.toContain("Resolve extraction issue: MISSING_SOURCE_REFERENCE");
+    expect(
+      getApprovalBlockers(
+        {
+          ...proposal,
+          finance: { ...proposal.finance, contractValue: 125000 },
+        },
+        "operational",
+        [staleIssue],
+      ),
+    ).toContain("Resolve extraction issue: MISSING_SOURCE_REFERENCE");
+  });
+
+  it("treats undated legacy plan rows as requiring review", () => {
+    expect(
+      planItemRequiresReview({
+        name: "Legacy delivery activity",
+        startDate: null,
+        endDate: null,
+      }),
+    ).toBe(true);
+    expect(
+      planItemRequiresReview({
+        name: "Source-backed milestone",
+        startDate: "2025-04-01",
+        endDate: "2025-04-01",
+        dateBasis: "EXACT",
+        reviewStatus: "NOT_REQUIRED",
+      }),
+    ).toBe(false);
+    expect(
+      planItemRequiresReview({
+        name: "Excluded clause",
+        startDate: null,
+        endDate: null,
+        reviewStatus: "EXCLUDED",
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps application administration out of the delivery plan", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "submit-application",
+          title: "Submit grant application",
+          workstream: "Application",
+          planDisposition: "EXCLUDE_APPLICATION_ADMIN",
+          timingBasis: "EXACT_DATE",
+          startDate: "2025-02-02",
+          endDate: "2025-02-02",
+        },
+        {
+          activityKey: "business-support",
+          title: "Deliver business support",
+          workstream: "Delivery",
+          planDisposition: "INCLUDE",
+          timingBasis: "PROPOSED_WINDOW",
+          startDate: "2025-04-01",
+          endDate: "2026-03-31",
+        },
+      ],
+    });
+
+    expect(proposal.planItems.map((item) => item.name)).toEqual([
+      "Deliver business support",
+    ]);
+  });
+
+  it("preserves source roles without inventing a named task assignee", () => {
+    const proposal = buildContractProposal({
+      project: {
+        managerId: "usr-edwin",
+        startDate: "2025-04-01",
+        endDate: "2026-03-31",
+      },
+      operationalActivities: [
+        {
+          activityKey: "monthly-monitoring",
+          title: "Run monthly monitoring cycle",
+          workstream: "Monitoring and Reporting",
+          phase: "Monitoring, Evaluation and Reporting",
+          deliveryStream: "SHARED",
+          planDisposition: "INCLUDE",
+          kind: "RECURRING_PROCESS",
+          ownerRole: "Innovation Adviser 1 / Project Manager",
+          plannedInstances: 12,
+          recurrence: "Monthly",
+          dependencyBasis: "PLANNING_ASSUMPTION",
+          dependencyRationale:
+            "Monitoring follows the start of participant delivery.",
+          timingBasis: "PROPOSED_WINDOW",
+          startDate: "2025-04-01",
+          endDate: "2026-03-31",
+        },
+      ],
+    });
+
+    expect(proposal.planItems[0]).toMatchObject({
+      kind: "Recurring process",
+      ownerId: null,
+      ownerRole: "Innovation Adviser 1 / Project Manager",
+      phase: "Monitoring, Evaluation and Reporting",
+      deliveryStream: "SHARED",
+      plannedInstances: 12,
+      recurrence: "Monthly",
+      dependencyBasis: "PLANNING_ASSUMPTION",
+    });
+  });
+
+  it("recovers explicit repeated-delivery counts from cited source text", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "peer-networks",
+          title: "Facilitate Peer Networks",
+          workstream: "Lot 1 Delivery",
+          planDisposition: "INCLUDE",
+          kind: "ACTIVITY",
+          plannedInstances: null,
+          recurrence: null,
+          timingBasis: "PROPOSED_WINDOW",
+          startDate: "2025-04-01",
+          endDate: "2026-03-31",
+          sourceRefs: [
+            {
+              ...sourceRef,
+              excerpt: "Delivery as high impact group sessions, (2 hours x 9).",
+            },
+          ],
+        },
+        {
+          activityKey: "accelerators",
+          title: "Deliver Innovation Accelerator",
+          workstream: "Lot 3 Delivery",
+          planDisposition: "INCLUDE",
+          kind: "ACTIVITY",
+          plannedInstances: null,
+          recurrence: null,
+          timingBasis: "PROPOSED_WINDOW",
+          startDate: "2025-04-01",
+          endDate: "2026-03-31",
+          sourceRefs: [
+            {
+              ...sourceRef,
+              excerpt: "3 Accelerators will be carried out during the project.",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(proposal.planItems[0]).toMatchObject({
+      kind: "Recurring process",
+      plannedInstances: 9,
+      recurrence: "9 sessions",
+    });
+    expect(proposal.planItems[1]).toMatchObject({
+      kind: "Recurring process",
+      plannedInstances: 3,
+      recurrence: "3 cohorts",
+    });
+  });
+
+  it("labels model-supplied repeated counts with their delivery pattern", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "peer-networks",
+          title: "Facilitate Peer Networks",
+          workstream: "Lot 1 Delivery",
+          kind: "ACTIVITY",
+          plannedInstances: 9,
+          recurrence: null,
+          timingBasis: "PROPOSED_WINDOW",
+          sourceRefs: [sourceRef],
+        },
+        {
+          activityKey: "accelerators",
+          title: "Deliver Innovation Accelerators",
+          workstream: "Lot 3 Delivery",
+          kind: "ACTIVITY",
+          plannedInstances: 3,
+          recurrence: null,
+          timingBasis: "PROPOSED_WINDOW",
+          sourceRefs: [sourceRef],
+        },
+      ],
+    });
+
+    expect(proposal.planItems[0].recurrence).toBe("9 sessions");
+    expect(proposal.planItems[1].recurrence).toBe("3 cohorts");
+  });
+
+  it("drops activities supported only by staffing-role evidence", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "manage-events",
+          title: "Day-to-Day Management of Events Programme",
+          workstream: "Governance",
+          kind: "RECURRING_PROCESS",
+          timingBasis: "PROPOSED_WINDOW",
+          startDate: "2025-04-01",
+          endDate: "2026-03-31",
+          sourceRefs: [
+            {
+              ...sourceRef,
+              contextType: "STAFFING_ROLES",
+              excerpt: "Day to day management of the events programme",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(proposal.planItems).toEqual([]);
+  });
+
+  it("does not invent a closure dependency from project-management convention", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "final-review",
+          title: "Final Project Review",
+          workstream: "Project Management",
+          phase: "Closure",
+          kind: "ACTIVITY",
+          timingBasis: "PROPOSED_WINDOW",
+          startDate: "2026-03-01",
+          endDate: "2026-03-30",
+          sourceRefs: [sourceRef],
+        },
+        {
+          activityKey: "project-completion",
+          title: "Project Completion and Cost Defrayal",
+          workstream: "Project Management",
+          phase: "Closure",
+          kind: "MILESTONE",
+          timingBasis: "EXACT_DATE",
+          startDate: "2026-03-31",
+          endDate: "2026-03-31",
+          sourceRefs: [sourceRef],
+        },
+      ],
+    });
+
+    const review = proposal.planItems.find((item) =>
+      /final project review/i.test(item.name),
+    );
+    const completion = proposal.planItems.find((item) =>
+      /completion and cost defrayal/i.test(item.name),
+    );
+    expect(review).toBeDefined();
+    expect(completion.dependencyIds).not.toContain(review.id);
+  });
+
+  it("bulk-confirms only dated plan assumptions", () => {
+    const reviewedAt = new Date("2026-08-12T12:00:00.000Z");
+    const result = confirmDatedPlanItems(
+      [
+        {
+          id: "dated",
+          startDate: "2025-04-01",
+          endDate: "2025-04-30",
+          dateBasis: "PROPOSED_WINDOW",
+          reviewStatus: "REVIEW_REQUIRED",
+        },
+        {
+          id: "undated",
+          startDate: null,
+          endDate: null,
+          dateBasis: "HUMAN_REQUIRED",
+          reviewStatus: "REVIEW_REQUIRED",
+        },
+        {
+          id: "exact",
+          startDate: "2026-03-31",
+          endDate: "2026-03-31",
+          dateBasis: "EXACT",
+          reviewStatus: "NOT_REQUIRED",
+        },
+      ],
+      { _id: "usr-maya", name: "Maya Patel" },
+      reviewedAt,
+    );
+
+    expect(result.confirmedCount).toBe(1);
+    expect(result.planItems[0]).toMatchObject({
+      dateBasis: "USER_CONFIRMED",
+      reviewStatus: "CONFIRMED",
+      reviewedBy: "usr-maya",
+      reviewedAt,
+    });
+    expect(result.planItems[1].reviewStatus).toBe("REVIEW_REQUIRED");
+    expect(result.planItems[2].dateBasis).toBe("EXACT");
+  });
+
+  it("accepts all eligible plans with the creator as the default owner", () => {
+    const reviewedAt = new Date("2026-08-17T09:00:00.000Z");
+    const result = acceptAllPlanItems(
+      [
+        {
+          id: "dated",
+          startDate: "2025-04-01",
+          endDate: "2025-04-30",
+          dateBasis: "PROPOSED_WINDOW",
+          reviewStatus: "REVIEW_REQUIRED",
+          ownerId: null,
+        },
+        {
+          id: "already-assigned",
+          startDate: "2025-05-01",
+          endDate: "2025-05-31",
+          dateBasis: "USER_CONFIRMED",
+          reviewStatus: "CONFIRMED",
+          ownerId: "usr-edwin",
+        },
+        {
+          id: "undated",
+          startDate: null,
+          endDate: null,
+          dateBasis: "HUMAN_REQUIRED",
+          reviewStatus: "REVIEW_REQUIRED",
+          ownerId: null,
+        },
+        {
+          id: "excluded",
+          startDate: null,
+          endDate: null,
+          reviewStatus: "EXCLUDED",
+          ownerId: null,
+        },
+      ],
+      { _id: "usr-maya", name: "Maya Patel" },
+      reviewedAt,
+    );
+
+    expect(result).toMatchObject({
+      acceptedCount: 3,
+      assignedCount: 2,
+      confirmedCount: 1,
+      unresolvedCount: 1,
+    });
+    expect(result.planItems[0]).toMatchObject({
+      ownerId: "usr-maya",
+      dateBasis: "USER_CONFIRMED",
+      reviewStatus: "CONFIRMED",
+      reviewedBy: "usr-maya",
+      reviewedAt,
+    });
+    expect(result.planItems[1].ownerId).toBe("usr-edwin");
+    expect(result.planItems[2]).toMatchObject({
+      ownerId: "usr-maya",
+      reviewStatus: "REVIEW_REQUIRED",
+    });
+    expect(result.planItems[3].ownerId).toBeNull();
   });
 });

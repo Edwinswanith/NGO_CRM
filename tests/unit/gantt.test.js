@@ -3,6 +3,7 @@ import {
   buildTimelineTicks,
   getPlanStats,
   getTimelineWindow,
+  hasPlanDates,
   positionPlanItem,
 } from "../../src/lib/gantt.js";
 
@@ -38,6 +39,13 @@ describe("project Gantt helpers", () => {
     expect(ticks.at(-1).left).toBe(100);
   });
 
+  it("reduces tick density for a full-year project plan", () => {
+    const ticks = buildTimelineTicks("2025-04-01", "2026-03-31");
+    expect(ticks.length).toBeLessThan(20);
+    expect(ticks[0].value).toBe("2025-04-01");
+    expect(ticks.at(-1).value).toBe("2026-03-31");
+  });
+
   it("summarises milestones, dependencies and schedule attention", () => {
     expect(
       getPlanStats([
@@ -60,5 +68,17 @@ describe("project Gantt helpers", () => {
       attention: 1,
       milestones: 1,
     });
+  });
+
+  it("does not position undated source-backed activities as timeline bars", () => {
+    const item = {
+      kind: "Activity",
+      startDate: null,
+      endDate: null,
+      dateBasis: "HUMAN_REQUIRED",
+    };
+
+    expect(hasPlanDates(item)).toBe(false);
+    expect(positionPlanItem(item, "2025-04-01", "2026-03-31")).toBeNull();
   });
 });

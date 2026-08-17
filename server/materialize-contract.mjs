@@ -30,7 +30,7 @@ async function replaceMany(collection, records, session) {
 
 export async function materializeApprovedImport(db, importRecord, actor) {
   if (importRecord.state !== "APPROVED")
-    throw new Error("Both approvals are required before materialisation");
+    throw new Error("The current proposal must be approved before materialisation");
   const proposal = importRecord.proposal;
   if (!proposal) throw new Error("The approved extraction proposal is missing");
 
@@ -77,8 +77,26 @@ export async function materializeApprovedImport(db, importRecord, actor) {
     createdAt: now,
     createdBy: actor._id,
   };
+  const included = (items = []) =>
+    items
+      .map((item, index) => ({ item, index }))
+      .filter(
+        ({ item }) =>
+          item.reviewStatus !== "EXCLUDED" &&
+          item.resolutionStatus !== "EXCLUDED",
+      );
   const obligationIds = new Map();
-  const obligations = (proposal.obligations || []).map((item, index) => {
+  const includedObligations = included(proposal.obligations);
+  const excludedObligationIds = new Set(
+    (proposal.obligations || [])
+      .filter(
+        (item) =>
+          item.reviewStatus === "EXCLUDED" ||
+          item.resolutionStatus === "EXCLUDED",
+      )
+      .map((item) => item.id),
+  );
+  const obligations = includedObligations.map(({ item, index }) => {
     const _id = stableId("obligation", importId, index);
     obligationIds.set(item.id, _id);
     return {
@@ -94,7 +112,13 @@ export async function materializeApprovedImport(db, importRecord, actor) {
     };
   });
   const commitmentIds = new Map();
-  const commitments = (proposal.eventCommitments || []).map((item, index) => {
+  const includedCommitments = included(proposal.eventCommitments).filter(
+    ({ item }) => !excludedObligationIds.has(item.obligationId),
+  );
+  const includedCommitmentIds = new Set(
+    includedCommitments.map(({ item }) => item.id),
+  );
+  const commitments = includedCommitments.map(({ item, index }) => {
     const _id = stableId("commitment", importId, index);
     commitmentIds.set(item.id, _id);
     return {
@@ -106,7 +130,10 @@ export async function materializeApprovedImport(db, importRecord, actor) {
       obligationId: obligationIds.get(item.obligationId) || item.obligationId,
       targetCount: Number(item.targetCount) || 0,
       scheduledCount: (proposal.events || []).filter(
-        (event) => event.commitmentId === item.id,
+        (event) =>
+          event.commitmentId === item.id &&
+          event.reviewStatus !== "EXCLUDED" &&
+          event.resolutionStatus !== "EXCLUDED",
       ).length,
       deliveredCount: 0,
       cancelledCount: 0,
@@ -118,9 +145,15 @@ export async function materializeApprovedImport(db, importRecord, actor) {
   });
   const eventIds = new Map();
   const commitmentByProposalId = new Map(
-    (proposal.eventCommitments || []).map((item) => [item.id, item]),
+    includedCommitments.map(({ item }) => [item.id, item]),
   );
-  const events = (proposal.events || []).map((item, index) => {
+  const events = included(proposal.events)
+    .filter(
+      ({ item }) =>
+        !excludedObligationIds.has(item.obligationId) &&
+        (!item.commitmentId || includedCommitmentIds.has(item.commitmentId)),
+    )
+    .map(({ item, index }) => {
     const _id = stableId("event", importId, index);
     eventIds.set(item.id, _id);
     return {
@@ -130,7 +163,8 @@ export async function materializeApprovedImport(db, importRecord, actor) {
       projectId,
       commitmentId: commitmentIds.get(item.commitmentId) || item.commitmentId,
       obligationId: obligationIds.get(item.obligationId) || item.obligationId,
-      ownerId: item.ownerId || project.managerId,
+      ownerId: item.ownerId || null,
+      ownerAssignmentBasis: item.ownerId ? "HUMAN_ASSIGNED" : "UNASSIGNED",
       type: item.type || "Contract event",
       startDate: dateOrNull(item.startDate),
       endDate: dateOrNull(item.endDate || item.startDate),
@@ -143,8 +177,17 @@ export async function materializeApprovedImport(db, importRecord, actor) {
       createdAt: now,
       createdBy: actor._id,
     };
-  });
-  const plans = (proposal.planItems || []).map((item, index) => ({
+    });
+  const includedPlanItems = included(proposal.planItems)
+    .filter(({ item }) => !excludedObligationIds.has(item.obligationId))
+    .map(({ item }) => item);
+  const planIds = new Map(
+    includedPlanItems.map((item, index) => [
+      item.id,
+      stableId("plan", importId, index),
+    ]),
+  );
+  const plans = includedPlanItems.map((item, index) => ({
     ...item,
     _id: stableId("plan", importId, index),
     id: stableId("plan", importId, index),
@@ -159,12 +202,19 @@ export async function materializeApprovedImport(db, importRecord, actor) {
           : item.linkedRecordId,
     startDate: dateOrNull(item.startDate),
     endDate: dateOrNull(item.endDate),
-    ownerId: item.ownerId || project.managerId,
+    ownerId:
+      item.ownerId || importRecord.ownerId || importRecord.createdBy || actor._id,
+    ownerAssignmentBasis: item.ownerId
+      ? "HUMAN_ASSIGNED"
+      : "DEFAULT_CONTRACT_OWNER",
+    dependencyIds: (item.dependencyIds || [])
+      .map((dependencyId) => planIds.get(dependencyId))
+      .filter(Boolean),
     version: 1,
     createdAt: now,
     createdBy: actor._id,
   }));
-  const outputs = (proposal.outputs || []).map((item, index) => ({
+  const outputs = included(proposal.outputs).map(({ item, index }) => ({
     _id: stableId("output", importId, index),
     contractId,
     projectId,
@@ -182,6 +232,32 @@ export async function materializeApprovedImport(db, importRecord, actor) {
     createdAt: now,
     createdBy: actor._id,
   }));
+  const targetProfile = included(proposal.targetProfile).map(({ item, index }) => ({
+    ...item,
+    _id: stableId("target", importId, index),
+    contractId,
+    projectId,
+    status: "CONFIRMED",
+    confirmedAt: now,
+    confirmedBy: actor._id,
+    version: 1,
+    createdAt: now,
+    createdBy: actor._id,
+  }));
+  const contractControls = included(proposal.contractControls).map(
+    ({ item, index }) => ({
+      ...item,
+      _id: stableId("control", importId, index),
+      contractId,
+      projectId,
+      status: "CONFIRMED",
+      confirmedAt: now,
+      confirmedBy: actor._id,
+      version: 1,
+      createdAt: now,
+      createdBy: actor._id,
+    }),
+  );
   const finance = proposal.finance
     ? [
         {
@@ -260,6 +336,16 @@ export async function materializeApprovedImport(db, importRecord, actor) {
       await replaceMany(db.collection("events"), events, session);
       await replaceMany(db.collection("projectPlanItems"), plans, session);
       await replaceMany(db.collection("outputs"), outputs, session);
+      await replaceMany(
+        db.collection("projectTargetProfiles"),
+        targetProfile,
+        session,
+      );
+      await replaceMany(
+        db.collection("projectContractControls"),
+        contractControls,
+        session,
+      );
       await replaceMany(db.collection("financialSummaries"), finance, session);
       await db
         .collection("workbookDefinitions")

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-export const CONTRACT_SOURCE_PARSER_VERSION = "contract-source-v3";
+export const CONTRACT_SOURCE_PARSER_VERSION = "contract-source-v4";
 
 const routeKeywords = Object.freeze({
   project: [
@@ -48,6 +48,36 @@ const routeKeywords = Object.freeze({
     "start date",
     "end date",
   ],
+  planning: [
+    "delivery model",
+    "delivery plan",
+    "implementation plan",
+    "mobilisation",
+    "mobilization",
+    "engagement plan",
+    "recruitment",
+    "onboarding",
+    "enrolment",
+    "diagnostic",
+    "business support",
+    "mentoring",
+    "peer network",
+    "training",
+    "webinar",
+    "accelerator",
+    "cohort",
+    "grant process",
+    "grant application",
+    "referral",
+    "risk register",
+    "performance review",
+    "corrective action",
+    "crm",
+    "evidence collection",
+    "delivery partner",
+    "workstream",
+    "project closure",
+  ],
   finance: [
     "budget",
     "grant value",
@@ -82,6 +112,38 @@ const namedRolePattern =
 const staffingRolePattern =
   /\b(?:list the posts?\s*\/\s*roles?|key responsibilities|proposed fte|fte\*? in post|innovation adviser\s*1\s*\/\s*project manager)\b/i;
 
+function explicitLotScope(text) {
+  const opening = String(text || "").slice(0, 600);
+  const match = opening.match(
+    /(?:^|\n)(?:\d+:\s*\[\s*["']?)?(?:part\s+\d+\s*)?(?:section\s+\d+\s*)?(?:for\s+)?lot\s*([1-9]\d*)\b/i,
+  );
+  return match ? `LOT_${Number(match[1])}` : null;
+}
+
+function lotScopeByUnit(units) {
+  const result = new Map();
+  const byAsset = new Map();
+  for (const unit of units) {
+    const list = byAsset.get(unit.assetId) || [];
+    list.push(unit);
+    byAsset.set(unit.assetId, list);
+  }
+  for (const assetUnits of byAsset.values()) {
+    let currentScope = null;
+    let currentLocatorType = null;
+    for (const unit of [...assetUnits].sort(
+      (left, right) => Number(left.sequence || 0) - Number(right.sequence || 0),
+    )) {
+      if (currentLocatorType && currentLocatorType !== unit.locatorType)
+        currentScope = null;
+      currentLocatorType = unit.locatorType;
+      currentScope = explicitLotScope(unit.text) || currentScope;
+      result.set(unit._id, currentScope);
+    }
+  }
+  return result;
+}
+
 function hash(value) {
   return createHash("sha256").update(String(value)).digest("hex");
 }
@@ -95,15 +157,23 @@ function sourceUnit({
   sequence,
   reviewRequired = false,
 }) {
-  const normalizedText = String(text || "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const rawText = String(text || "").replace(/\r\n?/g, "\n");
+  const normalizedText = ["table", "xlsx_range"].includes(locatorType)
+    ? rawText
+        .split("\n")
+        .map((line) => line.replace(/[ \t]+/g, " ").trim())
+        .filter(Boolean)
+        .join("\n")
+        .trim()
+    : rawText.replace(/\s+/g, " ").trim();
   const identity = `${importId}:${asset._id}:${locatorType}:${JSON.stringify(locator)}`;
   return {
     _id: `source-${hash(identity).slice(0, 32)}`,
     importId,
     assetId: asset._id,
     assetName: asset.name,
+    parentAssetId: asset.parentAssetId || documentParent(asset) || null,
+    embeddedPath: asset.embeddedPath || null,
     mimeType: asset.mimeType,
     locatorType,
     page: locator.page ?? null,
@@ -120,6 +190,10 @@ function sourceUnit({
     assignments: [],
     parserVersion: CONTRACT_SOURCE_PARSER_VERSION,
   };
+}
+
+function documentParent(asset) {
+  return asset.virtual ? asset.parentAssetId : null;
 }
 
 function unitsForParsedDocument(importId, document, asset) {
@@ -235,12 +309,22 @@ export function buildSourceManifest(importId, parsedDocuments, assets) {
   const unreadableUnitCount = units.filter(
     (unit) => unit.quality !== "READABLE",
   ).length;
+  const embeddedAssetCount = assets.filter(
+    (asset) => asset.parentAssetId || asset.virtual,
+  ).length;
+  const unreadableEmbeddedObjectCount = assetAccounting.reduce(
+    (total, item) => total + Number(item.unreadableEmbeddedObjectCount || 0),
+    0,
+  );
   return {
     manifest: {
       _id: `manifest-${hash(importId).slice(0, 24)}`,
       importId,
       parserVersion: CONTRACT_SOURCE_PARSER_VERSION,
       assetCount: assets.length,
+      uploadedAssetCount: assets.length - embeddedAssetCount,
+      embeddedAssetCount,
+      unreadableEmbeddedObjectCount,
       unitCount: units.length,
       readableUnitCount: units.length - unreadableUnitCount,
       unreadableUnitCount,
@@ -256,6 +340,7 @@ export function buildSourceManifest(importId, parsedDocuments, assets) {
 }
 
 export function routeSourceUnits(units) {
+  const scopedLots = lotScopeByUnit(units);
   const tablesByAsset = new Map();
   for (const unit of units) {
     if (unit.locatorType !== "table") continue;
@@ -288,6 +373,7 @@ export function routeSourceUnits(units) {
         ...unit,
         assignments: ["duplicate"],
         duplicateOf: duplicateTable._id,
+        scopeTag: scopedLots.get(unit._id) || null,
       };
 
     let assignments = Object.entries(routeKeywords)
@@ -295,21 +381,21 @@ export function routeSourceUnits(units) {
         keywords.some((keyword) => haystack.includes(keyword)),
       )
       .map(([route]) => route);
+    if (assignments.includes("delivery")) assignments.push("planning");
     const hasProjectTiming =
       calendarDatePattern.test(haystack) && projectTimingPattern.test(haystack);
-    if (
-      hasProjectTiming ||
-      namedRolePattern.test(haystack) ||
-      leadingUnitIds.has(`${unit.assetId}:${unit._id}`)
-    )
+    const hasNamedRole = namedRolePattern.test(haystack);
+    const isLeadingUnit = leadingUnitIds.has(`${unit.assetId}:${unit._id}`);
+    if (hasProjectTiming || hasNamedRole || isLeadingUnit)
       assignments.push("project");
-    if (hasProjectTiming) assignments.push("schedule");
+    if (hasProjectTiming) assignments.push("schedule", "planning");
+    if (hasNamedRole || isLeadingUnit) assignments.push("planning");
     if (unit.locatorType === "table" && staffingRolePattern.test(haystack)) {
       assignments = assignments.filter(
         (assignment) =>
           !["delivery", "reporting", "schedule"].includes(assignment),
       );
-      assignments.push("project");
+      assignments.push("project", "planning");
     }
     if (unit.locatorType === "xlsx_range" && !assignments.includes("finance"))
       assignments.push("finance");
@@ -323,6 +409,7 @@ export function routeSourceUnits(units) {
           : hasProjectTiming
             ? "PROJECT_TIMING"
             : "GENERAL",
+      scopeTag: scopedLots.get(unit._id) || null,
     };
   });
 }
@@ -361,7 +448,7 @@ export function sourceUnitsAsPrompt(units) {
   return units
     .map(
       (unit) =>
-        `[sourceUnitId=${unit._id}; assetId=${unit.assetId}; locator=${unit.locatorType}; context=${unit.contextType || "GENERAL"}; page=${unit.page ?? ""}; section=${unit.section ?? ""}; range=${unit.range ?? ""}]\n${unit.text}`,
+        `[sourceUnitId=${unit._id}; assetId=${unit.assetId}; locator=${unit.locatorType}; context=${unit.contextType || "GENERAL"}; scope=${unit.scopeTag || "UNSCOPED"}; page=${unit.page ?? ""}; section=${unit.section ?? ""}; range=${unit.range ?? ""}]\n${unit.text}`,
     )
     .join("\n\n");
 }

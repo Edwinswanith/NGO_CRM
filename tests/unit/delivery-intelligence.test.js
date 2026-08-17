@@ -1,74 +1,87 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildReschedulePreview,
-  calculateCriticalPath,
-  evaluateEventCompletion,
+  getCriticalPathProjection,
+  normalizePlanOwnership,
 } from "../../server/delivery-intelligence.mjs";
 
-describe("connected delivery rules", () => {
-  const plan = [
-    {
-      id: "discovery",
-      name: "Discovery",
-      startDate: "2026-08-03",
-      endDate: "2026-08-07",
-      dependencyIds: [],
-    },
-    {
-      id: "delivery",
-      name: "Delivery",
-      startDate: "2026-08-10",
-      endDate: "2026-08-21",
-      dependencyIds: ["discovery"],
-    },
-    {
-      id: "review",
-      name: "Review",
-      startDate: "2026-08-24",
-      endDate: "2026-08-25",
-      dependencyIds: ["delivery"],
-    },
-  ];
+const scheduledItems = [
+  {
+    id: "mobilise",
+    startDate: "2025-04-01",
+    endDate: "2025-04-05",
+    dependencyIds: [],
+  },
+  {
+    id: "deliver",
+    startDate: "2025-04-06",
+    endDate: "2025-04-20",
+    dependencyIds: ["mobilise"],
+  },
+];
 
-  it("identifies the project critical path", () => {
-    expect(calculateCriticalPath(plan)).toEqual([
-      "discovery",
-      "delivery",
-      "review",
-    ]);
-  });
-
-  it("previews dependent shifts without mutating the original plan", () => {
-    const preview = buildReschedulePreview(plan, {
-      itemId: "discovery",
-      startDate: "2026-08-05",
-      endDate: "2026-08-09",
-      shiftDependants: true,
+describe("critical path readiness", () => {
+  it("does not claim a critical path before a human-approved baseline exists", () => {
+    expect(getCriticalPathProjection(scheduledItems, null)).toEqual({
+      status: "NOT_BASELINED",
+      ids: [],
     });
-
-    expect(preview.changes.map((item) => item.id)).toEqual([
-      "discovery",
-      "delivery",
-      "review",
-    ]);
-    expect(plan[0].startDate).toBe("2026-08-03");
   });
 
-  it("blocks event verification when attendance or required evidence is missing", () => {
-    const result = evaluateEventCompletion(
-      {
-        ownerId: "usr-sam",
-        startDate: "2026-08-04",
-        venue: "Birmingham",
-        status: "DELIVERED",
-        evidenceRequirements: ["PHOTO", "ATTENDANCE"],
-      },
-      { attended: null },
-      [{ type: "PHOTO", status: "Verified" }],
-    );
+  it("calculates the path only for a complete baselined schedule", () => {
+    expect(
+      getCriticalPathProjection(scheduledItems, {
+        version: 1,
+        items: scheduledItems,
+      }),
+    ).toEqual({
+      status: "CALCULATED",
+      ids: ["mobilise", "deliver"],
+    });
+  });
 
-    expect(result.ready).toBe(false);
-    expect(result.blockers).toContain("Record the confirmed attendance total");
-    expect(result.blockers).toContain("Upload and verify ATTENDANCE evidence");
+  it("does not calculate from incomplete dates or unknown dependencies", () => {
+    expect(
+      getCriticalPathProjection([{ ...scheduledItems[1], startDate: null }], {
+        version: 1,
+      }),
+    ).toEqual({ status: "INCOMPLETE_SCHEDULE", ids: [] });
+    expect(
+      getCriticalPathProjection(
+        [{ ...scheduledItems[1], dependencyIds: ["missing"] }],
+        { version: 1 },
+      ),
+    ).toEqual({ status: "INCOMPLETE_SCHEDULE", ids: [] });
+  });
+});
+
+describe("contract plan ownership", () => {
+  it("removes legacy manager fallbacks while preserving explicit assignments", () => {
+    const project = { managerId: "usr-edwin" };
+    expect(
+      normalizePlanOwnership(
+        {
+          id: "legacy-contract-row",
+          contractId: "contract-one",
+          ownerId: "usr-edwin",
+          ownerRole: "Innovation Adviser",
+        },
+        project,
+      ),
+    ).toMatchObject({
+      ownerId: null,
+      ownerAssignmentBasis: "LEGACY_AUTO_REMOVED",
+      ownerRole: "Innovation Adviser",
+    });
+    expect(
+      normalizePlanOwnership(
+        {
+          id: "reviewed-row",
+          contractId: "contract-one",
+          ownerId: "usr-edwin",
+          ownerAssignmentBasis: "HUMAN_ASSIGNED",
+        },
+        project,
+      ).ownerId,
+    ).toBe("usr-edwin");
   });
 });

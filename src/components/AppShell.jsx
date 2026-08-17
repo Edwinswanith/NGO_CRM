@@ -15,6 +15,7 @@ import {
   Network,
   OfficeChair,
   SignOut,
+  SidebarSimple,
   SquaresFour,
   UsersThree,
   X,
@@ -36,6 +37,15 @@ const navigation = [
   { to: "/reports", label: "Reports", icon: ChartBar },
   { to: "/administration", label: "Administration", icon: GearSix },
 ];
+const sidebarPreferenceKey = "connected-growth-sidebar-collapsed";
+
+function savedSidebarPreference() {
+  try {
+    return localStorage.getItem(sidebarPreferenceKey) === "true";
+  } catch {
+    return false;
+  }
+}
 
 function containKeyboardFocus(event, container) {
   if (event.key !== "Tab" || !container) return;
@@ -64,6 +74,9 @@ export function AppShell({
   onLogout,
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    savedSidebarPreference,
+  );
   const [searchOpen, setSearchOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -176,8 +189,20 @@ export function AppShell({
     setQuery("");
   };
 
+  const updateSidebarPreference = (collapsed) => {
+    setSidebarCollapsed(collapsed);
+    try {
+      localStorage.setItem(sidebarPreferenceKey, String(collapsed));
+    } catch {
+      // The layout still works when browser storage is unavailable.
+    }
+  };
+
   return (
-    <div className="app-shell">
+    <div
+      className={`app-shell ${sidebarCollapsed ? "app-shell--sidebar-collapsed" : ""}`}
+      data-testid="app-shell"
+    >
       <button
         ref={menuButtonRef}
         className="mobile-menu-button"
@@ -235,6 +260,16 @@ export function AppShell({
             </NavLink>
           ))}
         </nav>
+        <button
+          type="button"
+          className="sidebar-collapse-button"
+          aria-label="Hide side panel"
+          aria-controls="primary-sidebar"
+          onClick={() => updateSidebarPreference(true)}
+        >
+          <SidebarSimple size={19} />
+          <span>Hide side panel</span>
+        </button>
         <div className="persona-switcher">
           <Avatar name={currentUser?.name} />
           <label>
@@ -269,6 +304,18 @@ export function AppShell({
       </aside>
       <div className="app-main">
         <header className="topbar">
+          {sidebarCollapsed && (
+            <button
+              type="button"
+              className="sidebar-restore-button"
+              aria-label="Show side panel"
+              aria-controls="primary-sidebar"
+              onClick={() => updateSidebarPreference(false)}
+            >
+              <SidebarSimple size={19} />
+              <span>Show side panel</span>
+            </button>
+          )}
           <button
             ref={searchButtonRef}
             className="topbar-search"

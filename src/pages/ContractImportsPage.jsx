@@ -2,12 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
+  CaretRight,
   CheckCircle,
   FileArrowUp,
   FileText,
   LinkSimple,
   MagnifyingGlass,
   ShieldCheck,
+  Trash,
   WarningCircle,
 } from "@phosphor-icons/react";
 import {
@@ -21,6 +23,7 @@ import { formatDate } from "../lib/format.js";
 import {
   Button,
   EmptyState,
+  IconButton,
   InlineError,
   LoadingState,
   PageHeader,
@@ -31,17 +34,27 @@ import {
 import { DataTable } from "../components/DataTable.jsx";
 import { RecordForm } from "../components/RecordForm.jsx";
 import { ContractProcessingStatus } from "../components/ContractProcessingStatus.jsx";
+import { ValidationResolutionDrawer } from "../components/ValidationResolutionDrawer.jsx";
+import {
+  ProjectControls,
+  ProjectTargets,
+  SourcePackageNotice,
+} from "../components/ProjectPlanIntelligence.jsx";
+import {
+  hasExtractedFinanceTerms,
+  planItemRequiresReview,
+  requiresContractSource,
+  summarizeRequiredProjectFields,
+} from "../lib/contract-review.js";
 
-const lifecycle = [
-  "UPLOADED",
-  "VALIDATING",
-  "EXTRACTING",
-  "PM_REVIEW",
-  "IMPACT_REVIEW",
-  "ACTIVE",
-];
 const contractUat = import.meta.env.VITE_CONTRACT_UAT === "true";
 const contractUatUploadLimit = 4 * 1024 * 1024;
+const sourceValidationIssueCodes = new Set([
+  "MISSING_SOURCE_REFERENCE",
+  "UNKNOWN_SOURCE_UNIT",
+  "SOURCE_EXCERPT_MISMATCH",
+  "SOURCE_EXCERPT_HASH_MISMATCH",
+]);
 
 const projectFields = [
   ["name", "Project name"],
@@ -53,13 +66,46 @@ const projectFields = [
   ["managerId", "Project manager"],
   ["reportingToId", "Reporting to"],
 ];
+const requiredProjectFieldKeys = projectFields.map(([fieldKey]) => fieldKey);
+
+function validationTargetDetails(proposal, path) {
+  const [section, key] = String(path || "").split(".");
+  if (section === "project") {
+    const label = projectFields.find(([fieldKey]) => fieldKey === key)?.[1];
+    return {
+      label: label || key || "Project field",
+      value: proposal.project?.[key]?.value ?? "",
+    };
+  }
+  if (section === "finance")
+    return { label: "Finance and funding terms", value: "" };
+  const row = proposal?.[section]?.[Number(key)];
+  return {
+    label:
+      row?.title ||
+      row?.name ||
+      row?.clause ||
+      row?.code ||
+      `${section || "Proposal"} item`,
+    value: row?.value || row?.description || "",
+  };
+}
 
 function workflowPosition(state) {
   if (["QUARANTINED", "PROFILED", "VALIDATING_RESULT"].includes(state))
     return 1;
   if (["RETRYABLE_FAILED", "TERMINAL_FAILED"].includes(state)) return 2;
-  const index = lifecycle.indexOf(state);
-  return Math.max(0, index);
+  return (
+    {
+      UPLOADED: 0,
+      VALIDATING: 1,
+      EXTRACTING: 2,
+      PM_REVIEW: 3,
+      IMPACT_REVIEW: 3,
+      APPROVED: 3,
+      ACTIVE: 4,
+    }[state] ?? 0
+  );
 }
 
 async function uploadContractFile(file, importId) {
@@ -105,6 +151,8 @@ export function ContractImportsPage({ currentUser, showToast }) {
   const [imports, setImports] = useState([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState(null);
   const canUpload = ["programme_manager", "platform_admin"].includes(
     currentUser?.role,
@@ -125,6 +173,30 @@ export function ContractImportsPage({ currentUser, showToast }) {
   useEffect(() => {
     load();
   }, []);
+
+  const deleteContractPackage = async ({ confirmation }) => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      const response = await api(`/contract-imports/${deleteTarget._id}`, {
+        method: "DELETE",
+        body: { confirmation },
+      });
+      setImports((current) =>
+        current.filter((record) => record._id !== deleteTarget._id),
+      );
+      setDeleteTarget(null);
+      showToast(
+        response.meta?.sourceAssetsRetained
+          ? "Contract package removed; active-project source files were retained"
+          : "Contract package deleted",
+      );
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const upload = async (files) => {
     const selected = [...files];
@@ -192,7 +264,7 @@ export function ContractImportsPage({ currentUser, showToast }) {
       <PageHeader
         eyebrow="Projects / Contract intelligence"
         title="Contract imports"
-        description="Upload a private agreement package, review extracted obligations and create controlled delivery records only after two approvals."
+        description="Upload a private agreement package, review the extracted proposal and create the project with one accountable owner approval."
         action={
           <>
             <input
@@ -224,7 +296,7 @@ export function ContractImportsPage({ currentUser, showToast }) {
           <strong>Human approval remains authoritative</strong>
           <span>
             AI proposals do not create live projects, events or report values
-            until current-version operational and impact reviews are complete.
+            until the contract owner reviews and approves the current version.
           </span>
         </div>
       </div>
@@ -244,7 +316,7 @@ export function ContractImportsPage({ currentUser, showToast }) {
       {error && <InlineError message={error} onRetry={load} />}
       <SectionCard
         title="Import queue"
-        subtitle="Extraction state, approval owner and materialisation status"
+        subtitle="Extraction state, accountable owner and project creation status"
       >
         {loading ? (
           <LoadingState rows={7} />
@@ -252,6 +324,24 @@ export function ContractImportsPage({ currentUser, showToast }) {
           <DataTable
             rows={imports}
             onRowClick={(row) => navigate(`/contract-imports/${row._id}`)}
+            rowActions={(row) => (
+              <div className="contract-import-row-actions">
+                {row.createdBy === currentUser?._id && (
+                  <IconButton
+                    label={`Delete contract package ${row.name}`}
+                    onClick={() => setDeleteTarget(row)}
+                  >
+                    <Trash size={18} />
+                  </IconButton>
+                )}
+                <IconButton
+                  label={`Open ${row.name}`}
+                  onClick={() => navigate(`/contract-imports/${row._id}`)}
+                >
+                  <CaretRight size={17} />
+                </IconButton>
+              </div>
+            )}
             columns={[
               {
                 key: "name",
@@ -278,12 +368,12 @@ export function ContractImportsPage({ currentUser, showToast }) {
               {
                 key: "approvals",
                 label: "Review",
-                render: (value) =>
-                  value?.impact
-                    ? "Both reviews complete"
-                    : value?.operational
-                      ? "Impact review due"
-                      : "Operational review due",
+                render: (value, row) =>
+                  value?.owner || row.state === "ACTIVE"
+                    ? "Owner approval complete"
+                    : ["PM_REVIEW", "IMPACT_REVIEW"].includes(row.state)
+                      ? "Owner review due"
+                      : "Not ready for review",
               },
             ]}
           />
@@ -304,6 +394,32 @@ export function ContractImportsPage({ currentUser, showToast }) {
           />
         )}
       </SectionCard>
+      <RecordForm
+        open={Boolean(deleteTarget)}
+        title="Delete contract package"
+        description={
+          deleteTarget?.state === "ACTIVE"
+            ? "This removes the package from the import queue. Source files supporting the active project are retained for audit integrity. Type DELETE exactly to continue."
+            : "This removes the package and archives its uploaded source files and extraction records. Type DELETE exactly to continue."
+        }
+        fields={[
+          {
+            key: "confirmation",
+            label: "Type DELETE to confirm",
+            required: true,
+            full: true,
+            help: "The confirmation is case-sensitive.",
+            validate: (value) =>
+              value === "DELETE" ? null : "Enter DELETE exactly as shown",
+          },
+        ]}
+        initialValues={{ confirmation: "" }}
+        onClose={() => setDeleteTarget(null)}
+        onSubmit={deleteContractPackage}
+        busy={deleting}
+        submitLabel="Delete package"
+        submitVariant="danger"
+      />
     </>
   );
 }
@@ -386,20 +502,28 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
   const navigate = useNavigate();
   const [record, setRecord] = useState(null);
   const [assets, setAssets] = useState([]);
+  const [availableUsers, setAvailableUsers] = useState([]);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState("");
   const [sourceTarget, setSourceTarget] = useState(null);
+  const [planTarget, setPlanTarget] = useState(null);
+  const [resolutionTarget, setResolutionTarget] = useState(null);
+  const [resolutionSuggestions, setResolutionSuggestions] = useState([]);
+  const [resolutionLoading, setResolutionLoading] = useState(false);
   const [processing, setProcessing] = useState(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
 
   const load = async () => {
     try {
       setError(null);
-      const [response, progressResponse] = await Promise.all([
+      const [response, progressResponse, usersResponse] = await Promise.all([
         api(`/contract-imports/${id}`),
         api(`/contract-imports/${id}/progress`),
+        api("/users"),
       ]);
       setRecord(response.data);
       setProcessing(progressResponse.data);
+      setAvailableUsers(usersResponse.data || []);
       const linked = await Promise.all(
         (response.data.assetIds || []).map((assetId) =>
           api(`/assets/${assetId}`).then((result) => result.data),
@@ -451,7 +575,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
           },
         },
       });
-      showToast("Correction saved; previous approvals were cleared");
+      showToast("Correction saved; the previous owner approval was cleared");
       await load();
     } catch (reason) {
       showToast(reason.message, "danger");
@@ -484,7 +608,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
         },
       });
       setSourceTarget(null);
-      showToast("Source linked; previous approvals were cleared");
+      showToast("Source linked; the previous owner approval was cleared");
       await load();
     } catch (reason) {
       showToast(reason.message, "danger");
@@ -513,7 +637,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
         },
       });
       showToast(
-        "Coverage decision saved; operational approval is required again",
+        "Coverage decision saved; owner approval is required again",
       );
       await load();
     } catch (reason) {
@@ -523,28 +647,203 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
     }
   };
 
-  const approve = async (stage) => {
-    setBusy(stage);
+  const resolvePlanItem = async (values) => {
+    setBusy("plan-item");
+    try {
+      const row = planTarget.row;
+      await api(`/contract-imports/${id}/proposal`, {
+        method: "PATCH",
+        body: {
+          expectedVersion: record.version,
+          patch: {
+            planItemResolution: {
+              index: planTarget.index,
+              decision: values.decision,
+              name: values.name,
+              workstream: values.workstream,
+              ownerId: values.ownerId,
+              startDate: values.startDate,
+              endDate: values.endDate,
+              dependencyIds: values.dependencyIds || [],
+              reviewNote:
+                values.reviewNote ||
+                `Reviewed by ${currentUser.name}: ${row.timingRationale || "delivery timing confirmed"}`,
+            },
+          },
+        },
+      });
+      setPlanTarget(null);
+      showToast(
+        values.decision === "EXCLUDED"
+          ? "Plan item excluded; owner approval was cleared"
+          : "Plan item confirmed; owner approval was cleared",
+      );
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const approveAndCreate = async () => {
+    setBusy("approve-and-create");
     try {
       const response = await api(
-        `/contract-imports/${id}/actions/approve-${stage}`,
+        `/contract-imports/${id}/actions/approve-and-create`,
         {
           method: "POST",
           body: {
             expectedVersion: record.version,
-            reason: `Reviewed in the ${stage} contract workspace`,
+            reason:
+              "Contract owner reviewed the extracted proposal and approved project creation",
           },
         },
       );
-      showToast(
-        stage === "impact"
-          ? "Outputs and evidence approved; live records created"
-          : "Operational review approved",
-      );
-      if (response.data.projectId && stage === "impact") {
+      showToast("Contract approved; the project and delivery records are ready");
+      if (response.data.projectId) {
         navigate(`/projects/${response.data.projectId}`);
         return;
       }
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const rebuildPlan = async () => {
+    setBusy("rebuild-plan");
+    try {
+      await api(`/contract-imports/${id}/actions/rebuild-plan`, {
+        method: "POST",
+        body: {
+          expectedVersion: record.version,
+          reason:
+            "Upgrade legacy extraction to the source-backed planning pipeline",
+        },
+      });
+      showToast(
+        "Delivery plan rebuilt; review the proposed timing before approval",
+      );
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const recheckSources = async () => {
+    setBusy("recheck-sources");
+    try {
+      const response = await api(
+        `/contract-imports/${id}/actions/recheck-sources`,
+        {
+          method: "POST",
+          body: {
+            expectedVersion: record.version,
+            reason: "Recheck citations against the parsed source package",
+          },
+        },
+      );
+      const remaining = response.meta.sourceIssueCount;
+      showToast(
+        remaining
+          ? `Sources rechecked; ${remaining} citation issue${remaining === 1 ? "" : "s"} still need attention`
+          : "Sources rechecked; no citation blockers remain",
+        remaining ? "warning" : undefined,
+      );
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const openValidationResolution = async (issue) => {
+    const acknowledgementOnly =
+      issue.severity !== "BLOCKER" &&
+      !sourceValidationIssueCodes.has(issue.code);
+    const details = acknowledgementOnly
+      ? { label: issue.message || issue.code, value: "" }
+      : validationTargetDetails(record.proposal, issue.path);
+    setResolutionTarget({ issue, acknowledgementOnly, ...details });
+    setResolutionSuggestions([]);
+    if (acknowledgementOnly) {
+      setResolutionLoading(false);
+      return;
+    }
+    setResolutionLoading(true);
+    try {
+      const response = await api(
+        `/contract-imports/${id}/source-suggestions?path=${encodeURIComponent(issue.path)}`,
+      );
+      setResolutionSuggestions(response.data || []);
+    } catch (reason) {
+      showToast(
+        `${reason.message}. You can still confirm the item manually or exclude it.`,
+        "warning",
+      );
+    } finally {
+      setResolutionLoading(false);
+    }
+  };
+
+  const resolveValidation = async (values) => {
+    setBusy("resolve-validation");
+    try {
+      const response = await api(
+        `/contract-imports/${id}/actions/resolve-validation`,
+        {
+          method: "POST",
+          body: {
+            expectedVersion: record.version,
+            ...values,
+          },
+        },
+      );
+      const remaining = response.meta.remainingBlockerCount;
+      setResolutionTarget(null);
+      setResolutionSuggestions([]);
+      showToast(
+        remaining
+          ? `Resolution saved and revalidated; ${remaining} blocker${remaining === 1 ? "" : "s"} remain`
+          : "Resolution saved and revalidated; no blockers remain",
+        remaining ? "warning" : undefined,
+      );
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const acceptAllPlans = async () => {
+    setBusy("accept-all-plans");
+    try {
+      const response = await api(
+        `/contract-imports/${id}/actions/accept-all-plans`,
+        {
+          method: "POST",
+          body: {
+            expectedVersion: record.version,
+            reason:
+              "Contract owner accepted every included source-backed delivery plan",
+          },
+        },
+      );
+      const { acceptedCount, assignedCount, unresolvedCount } = response.meta;
+      const acceptedMessage = `${acceptedCount} plan${acceptedCount === 1 ? "" : "s"} accepted; ${assignedCount} unassigned plan${assignedCount === 1 ? "" : "s"} assigned to ${currentUser.name}`;
+      showToast(
+        unresolvedCount
+          ? `${acceptedMessage}. ${unresolvedCount} still need${unresolvedCount === 1 ? "s" : ""} dates before approval`
+          : acceptedMessage,
+        unresolvedCount ? "warning" : undefined,
+      );
       await load();
     } catch (reason) {
       showToast(reason.message, "danger");
@@ -584,6 +883,27 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
         "Contract import cancelled; retention cleanup will remove rejected source files after 30 days",
       );
       await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const deleteContractPackage = async ({ confirmation }) => {
+    setBusy("delete");
+    try {
+      const response = await api(`/contract-imports/${id}`, {
+        method: "DELETE",
+        body: { confirmation },
+      });
+      setDeleteOpen(false);
+      showToast(
+        response.meta?.sourceAssetsRetained
+          ? "Contract package removed; active-project source files were retained"
+          : "Contract package deleted",
+      );
+      navigate("/contract-imports", { replace: true });
     } catch (reason) {
       showToast(reason.message, "danger");
     } finally {
@@ -637,40 +957,53 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
         unsourcedOutputs: 0,
         financeMissingSource: 0,
         agentBlockers: 0,
+        sourceValidationIssues: 0,
+        planReviewRequired: 0,
+        datedPlanReviewRequired: 0,
       };
-    const fields = Object.values(record.proposal.project || {});
+    const coreFieldSummary = summarizeRequiredProjectFields(
+      record.proposal.project,
+      requiredProjectFieldKeys,
+    );
     return {
-      missing: fields.filter((field) => field.status === "MISSING").length,
-      conflicts: fields.filter((field) => field.status === "CONFLICT").length,
-      sources: fields.reduce(
-        (total, field) => total + (field.sourceRefs?.length || 0),
-        0,
-      ),
+      ...coreFieldSummary,
       coverageBlockers: !record.proposal.coverage?.length
         ? 1
         : record.proposal.coverage.filter(
             (row) =>
               row.status === "REVIEW_REQUIRED" ||
-              (row.status === "EXTRACTED" && !row.sourceRefs?.length),
+              (row.status === "EXTRACTED" &&
+                requiresContractSource(row) &&
+                !row.sourceRefs?.length),
           ).length,
       unsourcedObligations: (record.proposal.obligations || []).filter(
-        (obligation) => !obligation.sourceRefs?.length,
+        (obligation) =>
+          requiresContractSource(obligation) && !obligation.sourceRefs?.length,
       ).length,
       unsourcedOutputs: (record.proposal.outputs || []).filter(
-        (output) => !output.sourceRefs?.length,
+        (output) =>
+          requiresContractSource(output) && !output.sourceRefs?.length,
       ).length,
       financeMissingSource:
-        [
-          record.proposal.finance?.contractValue,
-          record.proposal.finance?.approvedBudget,
-          record.proposal.finance?.matchFunding,
-        ].some(
-          (value) => value !== null && value !== undefined && value !== "",
-        ) && !record.proposal.finance?.sourceRefs?.length
+        hasExtractedFinanceTerms(record.proposal.finance) &&
+        requiresContractSource(record.proposal.finance) &&
+        !record.proposal.finance?.sourceRefs?.length
           ? 1
           : 0,
       agentBlockers: (record.validationIssues || []).filter(
         (issue) => issue.severity === "BLOCKER",
+      ).length,
+      sourceValidationIssues: (record.validationIssues || []).filter((issue) =>
+        sourceValidationIssueCodes.has(issue.code),
+      ).length,
+      planReviewRequired: (record.proposal.planItems || []).filter(
+        planItemRequiresReview,
+      ).length,
+      datedPlanReviewRequired: (record.proposal.planItems || []).filter(
+        (item) =>
+          item.reviewStatus === "REVIEW_REQUIRED" &&
+          item.startDate &&
+          item.endDate,
       ).length,
     };
   }, [record]);
@@ -678,15 +1011,21 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
   if (error) return <InlineError message={error} onRetry={load} />;
   if (!record) return <LoadingState rows={10} />;
   const proposal = record.proposal;
-  const canOperational =
-    record.state === "PM_REVIEW" &&
+  const defaultPlanOwnerId =
+    record.ownerId || record.createdBy || currentUser?._id;
+  const defaultPlanOwner =
+    availableUsers.find((user) => user._id === defaultPlanOwnerId) ||
+    currentUser;
+  const isOwner =
+    (record.ownerId || record.createdBy) === currentUser?._id;
+  const canOwnerApprove =
+    ["PM_REVIEW", "IMPACT_REVIEW"].includes(record.state) &&
+    isOwner &&
     ["programme_manager", "platform_admin"].includes(currentUser?.role);
-  const canImpact =
-    record.state === "IMPACT_REVIEW" &&
-    ["impact_officer", "platform_admin"].includes(currentUser?.role);
   const canControl = ["programme_manager", "platform_admin"].includes(
     currentUser?.role,
   );
+  const canDelete = record.createdBy === currentUser?._id;
   const canEditProposal = [
     "programme_manager",
     "impact_officer",
@@ -695,6 +1034,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
   const operationalBlocked =
     reviewSummary.missing > 0 ||
     reviewSummary.conflicts > 0 ||
+    reviewSummary.planReviewRequired > 0 ||
     reviewSummary.agentBlockers > 0;
   const impactBlocked =
     reviewSummary.coverageBlockers > 0 ||
@@ -702,6 +1042,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
     reviewSummary.unsourcedOutputs > 0 ||
     reviewSummary.financeMissingSource > 0 ||
     reviewSummary.agentBlockers > 0;
+  const ownerApprovalBlocked = operationalBlocked || impactBlocked;
 
   return (
     <>
@@ -718,32 +1059,18 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
             >
               Import queue
             </Button>
-            {canOperational && (
+            {canOwnerApprove && (
               <Button
                 icon={CheckCircle}
-                disabled={Boolean(busy) || operationalBlocked}
-                onClick={() => approve("operational")}
+                disabled={Boolean(busy) || ownerApprovalBlocked}
+                onClick={approveAndCreate}
                 title={
-                  operationalBlocked
-                    ? "Resolve missing fields, conflicts and validation blockers first"
-                    : "Approve operational extraction"
+                  ownerApprovalBlocked
+                    ? "Resolve every field, planning, coverage and source blocker first"
+                    : "Approve the reviewed contract proposal and create the project"
                 }
               >
-                Approve operational data
-              </Button>
-            )}
-            {canImpact && (
-              <Button
-                icon={ShieldCheck}
-                disabled={Boolean(busy) || impactBlocked}
-                onClick={() => approve("impact")}
-                title={
-                  impactBlocked
-                    ? "Resolve coverage, source-link and validation blockers first"
-                    : "Approve outputs and evidence"
-                }
-              >
-                Approve outputs & evidence
+                Approve and create project
               </Button>
             )}
             {record.state === "QUARANTINED" && canControl && (
@@ -770,6 +1097,16 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                 Cancel import
               </Button>
             )}
+            {canDelete && (
+              <Button
+                variant="danger-ghost"
+                icon={Trash}
+                aria-label="Delete contract package"
+                title="Delete contract package"
+                disabled={Boolean(busy)}
+                onClick={() => setDeleteOpen(true)}
+              />
+            )}
           </div>
         }
       >
@@ -782,8 +1119,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
             "Uploaded",
             "Validated",
             "Extracted",
-            "Operational review",
-            "Outputs & evidence",
+            "Owner review",
             "Live records",
           ]}
         />
@@ -892,6 +1228,10 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                   </dd>
                 </div>
                 <div>
+                  <dt>Plan assumptions to confirm</dt>
+                  <dd>{reviewSummary.planReviewRequired}</dd>
+                </div>
+                <div>
                   <dt>Validation blockers</dt>
                   <dd>{reviewSummary.agentBlockers}</dd>
                 </div>
@@ -903,14 +1243,17 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
             </SectionCard>
           </aside>
           <main className="proposal-workspace">
-            {record.state === "IMPACT_REVIEW" && (
+            <SourcePackageNotice sourcePackage={proposal.sourcePackage} />
+            {["PM_REVIEW", "IMPACT_REVIEW"].includes(record.state) && (
               <SectionCard
-                title="Outputs & evidence review"
-                subtitle="Confirm what will be reported, how it is evidenced and whether every relevant contract clause is accounted for before live records are created."
+                title="Contract owner review"
+                subtitle="Confirm the project setup, delivery plan, reporting evidence and contract coverage before creating live records."
                 className="impact-review-guide"
                 action={
                   <StatusBadge>
-                    {impactBlocked ? "Needs attention" : "Ready to approve"}
+                    {ownerApprovalBlocked
+                      ? "Needs attention"
+                      : "Ready to approve"}
                   </StatusBadge>
                 }
               >
@@ -919,15 +1262,14 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                   <div>
                     <strong>What you need to do now</strong>
                     <p>
-                      Review the expanded Reporting and Coverage sections below.
-                      Green checks mean there is no deterministic blocker; final
-                      approval remains a human decision.
+                      Review the project fields, plan, reporting and coverage
+                      sections below. Green checks mean there is no
+                      deterministic blocker; your approval creates the project.
                     </p>
-                    {!canImpact && (
+                    {!isOwner && (
                       <small>
-                        You can read this review, but an Impact Officer must
-                        sign in to approve it. The operational and impact
-                        approvers must be different people.
+                        You have oversight access to this review. The accountable
+                        contract owner completes the approval and project setup.
                       </small>
                     )}
                   </div>
@@ -998,8 +1340,24 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
             )}
             {record.validationIssues?.length > 0 && (
               <SectionCard
-                title="Validation messages"
-                subtitle="Independent review and deterministic checks that require attention"
+                title="Resolution centre"
+                subtitle="Resolve unsupported information with stored evidence, an explicit owner decision or exclusion"
+                action={
+                  reviewSummary.sourceValidationIssues > 0 &&
+                  canOwnerApprove &&
+                  record.state === "PM_REVIEW" ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={Boolean(busy)}
+                      onClick={recheckSources}
+                    >
+                      {busy === "recheck-sources"
+                        ? "Rechecking sources…"
+                        : "Recheck citations"}
+                    </Button>
+                  ) : null
+                }
               >
                 <DataTable
                   rows={record.validationIssues}
@@ -1020,6 +1378,51 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                       key: "sourceRefs",
                       label: "Sources",
                       render: (value) => `${value?.length || 0} linked`,
+                    },
+                    {
+                      key: "resolutionAction",
+                      label: "Action",
+                      render: (_value, issue) => {
+                        const match = /^planItems\.(\d+)$/.exec(
+                          String(issue.path || ""),
+                        );
+                        const index = match ? Number(match[1]) : -1;
+                        const row = proposal.planItems?.[index];
+                        if (sourceValidationIssueCodes.has(issue.code))
+                          return (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={!canEditProposal || Boolean(busy)}
+                              onClick={() => openValidationResolution(issue)}
+                            >
+                              Resolve
+                            </Button>
+                          );
+                        if (issue.severity !== "BLOCKER")
+                          return (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={!canEditProposal || Boolean(busy)}
+                              onClick={() => openValidationResolution(issue)}
+                            >
+                              Acknowledge
+                            </Button>
+                          );
+                        return row ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!canEditProposal || Boolean(busy)}
+                            onClick={() => setPlanTarget({ row, index })}
+                          >
+                            Review plan
+                          </Button>
+                        ) : (
+                          "—"
+                        );
+                      },
                     },
                   ]}
                 />
@@ -1109,21 +1512,100 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
               />
             </SectionCard>
             <SectionCard
-              title="Proposed Gantt plan"
-              subtitle="Dates labelled estimated remain editable after approval; event-owned milestones stay linked to their event record"
+              title="Source-backed delivery plan"
+              subtitle={`${proposal.planItems?.filter((item) => item.reviewStatus !== "EXCLUDED").length || 0} operational activities · ${defaultPlanOwner?.name || "Contract owner"} is assigned by default · ${reviewSummary.planReviewRequired} timing assumption${reviewSummary.planReviewRequired === 1 ? "" : "s"} to confirm`}
+              action={
+                canOwnerApprove &&
+                record.state === "PM_REVIEW" &&
+                proposal.planItems?.some(
+                  (item) => item.reviewStatus !== "EXCLUDED",
+                ) ? (
+                  <div className="action-row">
+                    <Button
+                      size="sm"
+                      disabled={Boolean(busy)}
+                      onClick={acceptAllPlans}
+                      title="Assign the contract owner to unassigned rows and accept every eligible plan without changing extracted dates"
+                    >
+                      {busy === "accept-all-plans"
+                        ? "Accepting plans…"
+                        : "Accept all plans"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={Boolean(busy)}
+                      onClick={rebuildPlan}
+                    >
+                      {busy === "rebuild-plan"
+                        ? "Rebuilding plan…"
+                        : "Rebuild delivery plan"}
+                    </Button>
+                  </div>
+                ) : null
+              }
               collapsible
-              defaultCollapsed={record.state === "IMPACT_REVIEW"}
+              defaultCollapsed={
+                record.state === "IMPACT_REVIEW" &&
+                reviewSummary.planReviewRequired === 0
+              }
             >
+              <div className="plan-review-explainer">
+                <ShieldCheck size={20} />
+                <div>
+                  <strong>
+                    Contract facts and planning assumptions stay separate
+                  </strong>
+                  <p>
+                    Exact dates come directly from the source. If the document
+                    does not state or deterministically anchor a date, the
+                    activity stays undated until a person sets it. The contract
+                    owner is assigned initially and can optionally reassign an
+                    individual activity. Accepting all never invents dates or
+                    bypasses date validation. Compliance clauses remain in the
+                    control ledger instead of becoming schedule bars.
+                  </p>
+                </div>
+              </div>
               <DataTable
-                rows={proposal.planItems || []}
+                rows={(proposal.planItems || []).filter(
+                  (item) => item.reviewStatus !== "EXCLUDED",
+                )}
                 columns={[
-                  { key: "name", label: "Plan item" },
+                  {
+                    key: "name",
+                    label: "Activity",
+                    render: (value, row) => (
+                      <div className="primary-cell">
+                        <strong>{value}</strong>
+                        <small>{row.description || "No delivery detail"}</small>
+                      </div>
+                    ),
+                  },
                   {
                     key: "kind",
                     label: "Type",
                     render: (value) => <StatusBadge>{value}</StatusBadge>,
                   },
-                  { key: "workstream", label: "Workstream" },
+                  {
+                    key: "workstream",
+                    label: "Phase / workstream",
+                    render: (value, row) => (
+                      <div className="primary-cell">
+                        <strong>{row.phase || "Delivery"}</strong>
+                        <small>{value || row.deliveryStream || "—"}</small>
+                      </div>
+                    ),
+                  },
+                  {
+                    key: "recurrence",
+                    label: "Delivery pattern",
+                    render: (value, row) =>
+                      value ||
+                      (row.plannedInstances > 1
+                        ? `${row.plannedInstances} planned instances`
+                        : "One-off"),
+                  },
                   {
                     key: "startDate",
                     label: "Start",
@@ -1138,8 +1620,60 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                   },
                   {
                     key: "dateBasis",
-                    label: "Date basis",
-                    render: (value) => <StatusBadge>{value}</StatusBadge>,
+                    label: "Timing evidence",
+                    render: (value, row) => (
+                      <div className="plan-evidence-cell">
+                        <StatusBadge>{value?.replaceAll("_", " ")}</StatusBadge>
+                        <small>{row.timingRationale || "—"}</small>
+                      </div>
+                    ),
+                  },
+                  {
+                    key: "ownerId",
+                    label: "Person in charge",
+                    render: (value, row) => {
+                      const owner =
+                        availableUsers.find(
+                          (user) =>
+                            user._id === (value || defaultPlanOwnerId),
+                        ) || defaultPlanOwner;
+                      return (
+                        <div className="primary-cell">
+                          <strong>{owner?.name || "Needs assignment"}</strong>
+                          {row.ownerRole && <small>{row.ownerRole}</small>}
+                        </div>
+                      );
+                    },
+                  },
+                  {
+                    key: "reviewStatus",
+                    label: "Review",
+                    render: (value) => (
+                      <StatusBadge>
+                        {value?.replaceAll("_", " ") || "NOT REQUIRED"}
+                      </StatusBadge>
+                    ),
+                  },
+                  {
+                    key: "reviewAction",
+                    label: "Action",
+                    render: (_value, row) => (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!canEditProposal || Boolean(busy)}
+                        onClick={() =>
+                          setPlanTarget({
+                            row,
+                            index: proposal.planItems.indexOf(row),
+                          })
+                        }
+                      >
+                        {planItemRequiresReview(row)
+                          ? "Review plan"
+                          : "Edit plan"}
+                      </Button>
+                    ),
                   },
                 ]}
               />
@@ -1281,6 +1815,15 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
               </dl>
             </SectionCard>
             <SectionCard
+              title="Contract targets and PM controls"
+              subtitle={`${proposal.targetProfile?.length || 0} target profile rows · ${proposal.contractControls?.length || 0} contractual controls · human approval pending`}
+              collapsible
+              defaultCollapsed={false}
+            >
+              <ProjectTargets rows={proposal.targetProfile || []} />
+              <ProjectControls rows={proposal.contractControls || []} />
+            </SectionCard>
+            <SectionCard
               title="Coverage audit"
               subtitle={`${proposal.coverage?.length || 0} clauses · ${reviewSummary.coverageBlockers} blocker${reviewSummary.coverageBlockers === 1 ? "" : "s"}`}
               collapsible
@@ -1386,9 +1929,120 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
         </div>
       )}
       <RecordForm
+        open={deleteOpen}
+        title="Delete contract package"
+        description={
+          record.state === "ACTIVE"
+            ? "This removes the package from the import queue. Source files supporting the active project are retained for audit integrity. Type DELETE exactly to continue."
+            : "This removes the package and archives its uploaded source files and extraction records. Type DELETE exactly to continue."
+        }
+        fields={[
+          {
+            key: "confirmation",
+            label: "Type DELETE to confirm",
+            required: true,
+            full: true,
+            help: "The confirmation is case-sensitive.",
+            validate: (value) =>
+              value === "DELETE" ? null : "Enter DELETE exactly as shown",
+          },
+        ]}
+        initialValues={{ confirmation: "" }}
+        onClose={() => setDeleteOpen(false)}
+        onSubmit={deleteContractPackage}
+        busy={busy === "delete"}
+        submitLabel="Delete package"
+        submitVariant="danger"
+      />
+      <RecordForm
+        open={Boolean(planTarget)}
+        title={`Review delivery activity${planTarget?.row?.name ? ` · ${planTarget.row.name}` : ""}`}
+        description="Confirm or exclude this source-backed activity. The contract owner is assigned initially, but you can optionally reassign it. Dates absent from the source must be entered by a human before a timeline bar is created."
+        fields={[
+          { key: "name", label: "Activity", required: true, full: true },
+          {
+            key: "workstream",
+            label: "Workstream",
+            required: true,
+          },
+          {
+            key: "ownerId",
+            label: "Person in charge",
+            type: "select",
+            options: availableUsers.map((user) => ({
+              value: user._id,
+              label: user.name,
+            })),
+            required: true,
+          },
+          {
+            key: "startDate",
+            label: "Start date",
+            type: "date",
+            required: (values) => values.decision === "CONFIRMED",
+            help: "Required only when this activity remains in the delivery plan.",
+          },
+          {
+            key: "endDate",
+            label: "End date",
+            type: "date",
+            required: (values) => values.decision === "CONFIRMED",
+            help: "Required only when this activity remains in the delivery plan.",
+          },
+          {
+            key: "dependencyIds",
+            label: "Dependencies",
+            type: "multiselect",
+            options: (proposal?.planItems || [])
+              .filter((item) => item.id !== planTarget?.row?.id)
+              .map((item) => ({ value: item.id, label: item.name })),
+            full: true,
+          },
+          {
+            key: "decision",
+            label: "Decision",
+            type: "select",
+            options: [
+              { value: "CONFIRMED", label: "Confirm in delivery plan" },
+              { value: "EXCLUDED", label: "Exclude from delivery plan" },
+            ],
+            required: true,
+          },
+          {
+            key: "reviewNote",
+            label: "Review note",
+            type: "textarea",
+            required: true,
+            full: true,
+          },
+        ]}
+        initialValues={{
+          name: planTarget?.row?.name || "",
+          workstream: planTarget?.row?.workstream || "Delivery",
+          ownerId:
+            planTarget?.row?.ownerId || defaultPlanOwnerId || "",
+          startDate:
+            String(planTarget?.row?.startDate || "").slice(0, 10) ||
+            String(proposal?.project?.startDate?.value || "").slice(0, 10),
+          endDate:
+            String(planTarget?.row?.endDate || "").slice(0, 10) ||
+            String(proposal?.project?.endDate?.value || "").slice(0, 10),
+          dependencyIds: planTarget?.row?.dependencyIds || [],
+          decision: "CONFIRMED",
+          reviewNote:
+            planTarget?.row?.reviewNote ||
+            planTarget?.row?.timingRationale ||
+            "Reviewed against the source-backed delivery model",
+        }}
+        onClose={() => setPlanTarget(null)}
+        onSubmit={resolvePlanItem}
+        busy={busy === "plan-item"}
+        submitLabel="Save plan decision"
+      />
+      <RecordForm
         open={Boolean(sourceTarget)}
         title={`Link contract source${sourceTarget?.label ? ` · ${sourceTarget.label}` : ""}`}
-        description="Record the exact source location and a short supporting excerpt. This correction resets both approvals."
+        description="Record the exact source location and a short supporting excerpt. This correction resets the owner approval."
         fields={[
           {
             key: "assetId",
@@ -1441,6 +2095,23 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
         onSubmit={linkSource}
         busy={busy === "source-link"}
         submitLabel="Link source"
+      />
+      <ValidationResolutionDrawer
+        open={Boolean(resolutionTarget)}
+        issue={resolutionTarget?.issue}
+        targetLabel={resolutionTarget?.label}
+        targetValue={resolutionTarget?.value}
+        acknowledgementOnly={resolutionTarget?.acknowledgementOnly}
+        suggestions={resolutionSuggestions}
+        loading={resolutionLoading}
+        busy={busy === "resolve-validation"}
+        onClose={() => {
+          if (busy !== "resolve-validation") {
+            setResolutionTarget(null);
+            setResolutionSuggestions([]);
+          }
+        }}
+        onSubmit={resolveValidation}
       />
     </>
   );

@@ -6,6 +6,10 @@ import {
   orderDocumentPackage,
 } from "./contract-intelligence.mjs";
 import { parseAsset, parsedPackageText } from "./document-parsers.mjs";
+import {
+  geminiModelFor,
+  geminiStructuredConfig,
+} from "./gemini-model-config.mjs";
 
 export const CONTRACT_PROMPT_VERSION = "contract-extraction-v3";
 export const CONTRACT_REVIEW_PROMPT_VERSION = "contract-review-v2";
@@ -539,8 +543,8 @@ export async function runGeminiContractAgent(db, importId) {
     .collection("contractImports")
     .findOne({ _id: importId });
   if (!importRecord) throw new Error("Contract import not found");
-  const model = process.env.GEMINI_EXTRACT_MODEL || "gemini-3.6-flash";
-  const reviewModel = process.env.GEMINI_REVIEW_MODEL || "gemini-2.5-pro";
+  const model = geminiModelFor("extract");
+  const reviewModel = geminiModelFor("review");
   const idempotencyKey = `${importId}:extract:${CONTRACT_SCHEMA_VERSION}:v${importRecord.version}`;
   const runId = `agent-${createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 24)}`;
   const startedAt = new Date();
@@ -574,11 +578,13 @@ export async function runGeminiContractAgent(db, importId) {
       contents: [
         { role: "user", parts: [{ text: prompt }, ...temporary.parts] },
       ],
-      config: {
-        temperature: 0,
-        responseMimeType: "application/json",
-        responseJsonSchema: extractionSchema,
-      },
+      config: geminiStructuredConfig({
+        schema: extractionSchema,
+        maxOutputTokens: Number(
+          process.env.GEMINI_EXTRACT_MAX_OUTPUT_TOKENS || 65536,
+        ),
+        thinkingLevel: "low",
+      }),
     });
     const extraction = hashSourceRefs(JSON.parse(response.text));
     const deterministicIssues = validateExtraction(
@@ -602,11 +608,13 @@ export async function runGeminiContractAgent(db, importId) {
           parts: [{ text: reviewPrompt }, ...temporary.parts],
         },
       ],
-      config: {
-        temperature: 0,
-        responseMimeType: "application/json",
-        responseJsonSchema: reviewSchema,
-      },
+      config: geminiStructuredConfig({
+        schema: reviewSchema,
+        maxOutputTokens: Number(
+          process.env.GEMINI_REVIEW_MAX_OUTPUT_TOKENS || 32768,
+        ),
+        thinkingLevel: "medium",
+      }),
     });
     const review = hashSourceRefs(JSON.parse(reviewResponse.text));
     proposal = applyIndependentReview(proposal, review);

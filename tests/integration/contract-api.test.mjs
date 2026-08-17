@@ -23,6 +23,8 @@ after(async () => {
   for (const collection of [
     "assets",
     "contractImports",
+    "contractProjectSpecs",
+    "contractSourceUnits",
     "extractionProposals",
     "contracts",
     "contractObligations",
@@ -96,6 +98,144 @@ describe("contract intelligence API", { concurrency: false }, () => {
       .expect(400);
   });
 
+  test("allows only the package creator to delete after typing DELETE", async () => {
+    const timestamp = Date.now();
+    const assetId = `asset-contract-delete-${timestamp}`;
+    const importId = `import-contract-delete-${timestamp}`;
+    createdIds.add(assetId);
+    createdIds.add(importId);
+    await db.collection("assets").insertOne({
+      _id: assetId,
+      name: "Delete me.docx",
+      pathname: `contracts/test/source/${assetId}.docx`,
+      storageProvider: "local",
+      mimeType:
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      size: 1000,
+      purpose: "CONTRACT_SOURCE",
+      ownerType: "contractImport",
+      ownerId: importId,
+      quarantineStatus: "CLEAN",
+      createdAt: new Date(),
+      createdBy: "usr-maya",
+    });
+    await db.collection("contractImports").insertOne({
+      _id: importId,
+      name: "Delete test package",
+      assetIds: [assetId],
+      state: "PM_REVIEW",
+      version: 1,
+      approvals: {},
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      createdBy: "usr-maya",
+    });
+    await db.collection("extractionProposals").insertOne({
+      _id: `proposal-${timestamp}`,
+      importId,
+      proposal: {},
+    });
+
+    const missingConfirmation = await request(app)
+      .delete(`/api/contract-imports/${importId}`)
+      .set(as("usr-maya"))
+      .send({ confirmation: "delete" })
+      .expect(400);
+    assert.match(missingConfirmation.body.error, /type DELETE/i);
+
+    const wrongUser = await request(app)
+      .delete(`/api/contract-imports/${importId}`)
+      .set(as("usr-hannah"))
+      .send({ confirmation: "DELETE" })
+      .expect(403);
+    assert.match(wrongUser.body.error, /created this contract package/i);
+
+    const deleted = await request(app)
+      .delete(`/api/contract-imports/${importId}`)
+      .set(as("usr-maya"))
+      .send({ confirmation: "DELETE" })
+      .expect(200);
+    assert.equal(deleted.body.data.archived, true);
+
+    const [archivedImport, archivedAsset, archivedProposal] =
+      await Promise.all([
+        db.collection("contractImports").findOne({ _id: importId }),
+        db.collection("assets").findOne({ _id: assetId }),
+        db.collection("extractionProposals").findOne({ importId }),
+      ]);
+    assert.equal(archivedImport.deletedBy, "usr-maya");
+    assert.equal(archivedAsset.archived, true);
+    assert.equal(archivedProposal.archived, true);
+
+    await request(app)
+      .get(`/api/contract-imports/${importId}`)
+      .set(as("usr-maya"))
+      .expect(404);
+    const list = await request(app)
+      .get("/api/contract-imports")
+      .set(as("usr-maya"))
+      .expect(200);
+    assert.equal(list.body.data.some((record) => record._id === importId), false);
+  });
+
+  test("retains source files when deleting a package linked to an active contract", async () => {
+    const timestamp = Date.now();
+    const assetId = `asset-active-package-${timestamp}`;
+    const importId = `import-active-package-${timestamp}`;
+    const contractId = `contract-active-package-${timestamp}`;
+    createdIds.add(assetId);
+    createdIds.add(importId);
+    createdIds.add(contractId);
+    await db.collection("assets").insertOne({
+      _id: assetId,
+      name: "Active agreement.pdf",
+      pathname: `contracts/test/source/${assetId}.pdf`,
+      storageProvider: "local",
+      mimeType: "application/pdf",
+      size: 1000,
+      purpose: "CONTRACT_SOURCE",
+      ownerType: "contractImport",
+      ownerId: importId,
+      quarantineStatus: "CLEAN",
+      createdAt: new Date(),
+      createdBy: "usr-maya",
+    });
+    await db.collection("contractImports").insertOne({
+      _id: importId,
+      name: "Active contract package",
+      assetIds: [assetId],
+      state: "ACTIVE",
+      version: 1,
+      approvals: {},
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      createdBy: "usr-maya",
+    });
+    await db.collection("contracts").insertOne({
+      _id: contractId,
+      importId,
+      assetIds: [assetId],
+      status: "ACTIVE",
+      createdAt: new Date(),
+      createdBy: "usr-maya",
+    });
+
+    const deleted = await request(app)
+      .delete(`/api/contract-imports/${importId}`)
+      .set(as("usr-maya"))
+      .send({ confirmation: "DELETE" })
+      .expect(200);
+    assert.equal(deleted.body.meta.sourceAssetsRetained, true);
+    assert.equal(
+      (await db.collection("assets").findOne({ _id: assetId })).archived,
+      undefined,
+    );
+    assert.equal(
+      (await db.collection("contracts").findOne({ _id: contractId })).status,
+      "ACTIVE",
+    );
+  });
+
   test("keeps imports quarantined until every source file is clean", async () => {
     const assetId = `asset-contract-quarantine-${Date.now()}`;
     const importId = `import-contract-quarantine-${Date.now()}`;
@@ -125,6 +265,354 @@ describe("contract intelligence API", { concurrency: false }, () => {
       .set(as("usr-maya"))
       .send({ fixture: {} })
       .expect(409);
+  });
+
+  test("repairs stale citation ids and rechecks an existing proposal", async () => {
+    const timestamp = Date.now();
+    const importId = `import-recheck-citations-${timestamp}`;
+    const sourceUnitId = `source-recheck-citations-${timestamp}`;
+    const assetId = `asset-recheck-citations-${timestamp}`;
+    const excerpt = "GRANT PERIOD: 1st April 2025 to 31st March 2026";
+    createdIds.add(importId);
+    createdIds.add(sourceUnitId);
+    createdIds.add(assetId);
+
+    await db.collection("contractSourceUnits").insertOne({
+      _id: sourceUnitId,
+      importId,
+      assetId,
+      locatorType: "paragraph",
+      paragraph: 12,
+      section: "Paragraph 12",
+      text: excerpt,
+      createdAt: new Date(),
+    });
+    await db.collection("contractImports").insertOne({
+      _id: importId,
+      name: "Citation recheck",
+      state: "PM_REVIEW",
+      version: 1,
+      ownerId: "usr-maya",
+      createdBy: "usr-maya",
+      approvals: {},
+      proposal: {
+        project: {
+          endDate: {
+            value: "2026-03-31",
+            status: "EXPLICIT",
+            compositeConfidence: 0.8,
+            sourceRefs: [
+              {
+                sourceUnitId: "source-stale-citation",
+                assetId,
+                locatorType: "paragraph",
+                paragraph: 12,
+                section: "Paragraph 12",
+                excerpt,
+              },
+            ],
+            reviewNote: null,
+          },
+          managerId: {
+            value: "usr-maya",
+            status: "EXPLICIT",
+            compositeConfidence: 1,
+            sourceRefs: [],
+            reviewNote: "Assigned by Maya Patel",
+            origin: "HUMAN",
+            humanConfirmedBy: "usr-maya",
+            humanConfirmedAt: new Date(),
+          },
+        },
+        planItems: [],
+        obligations: [],
+        outputs: [],
+        coverage: [],
+        finance: null,
+      },
+      validationIssues: [
+        {
+          code: "AMBIGUOUS_SOURCE_WORDING",
+          severity: "REVIEW_REQUIRED",
+          path: "sourceUnit.warning",
+          message: "Confirm the intended wording",
+          sourceRefs: [],
+        },
+        {
+          code: "SOURCE_EXCERPT_MISMATCH",
+          severity: "BLOCKER",
+          path: "project.endDate",
+          message: "project.endDate is not supported by its quoted source",
+          sourceRefs: [],
+        },
+        {
+          code: "MISSING_SOURCE_REFERENCE",
+          severity: "BLOCKER",
+          path: "project.managerId",
+          message: "project.managerId has no source reference",
+          sourceRefs: [],
+        },
+      ],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const rechecked = await request(app)
+      .post(`/api/contract-imports/${importId}/actions/recheck-sources`)
+      .set(as("usr-maya"))
+      .send({
+        expectedVersion: 1,
+        reason: "Recheck citations against the parsed source package",
+      })
+      .expect(200);
+
+    assert.equal(
+      rechecked.body.data.proposal.project.endDate.sourceRefs[0].sourceUnitId,
+      sourceUnitId,
+    );
+    assert.equal(rechecked.body.meta.sourceIssueCount, 0);
+    assert.equal(
+      rechecked.body.data.validationIssues.some(
+        (issue) =>
+          issue.code === "SOURCE_EXCERPT_MISMATCH" ||
+          issue.path === "project.managerId",
+      ),
+      false,
+    );
+    assert.equal(
+      rechecked.body.data.validationIssues.some(
+        (issue) => issue.code === "AMBIGUOUS_SOURCE_WORDING",
+      ),
+      true,
+    );
+  });
+
+  test("resolves a missing citation from stored evidence and revalidates automatically", async () => {
+    const timestamp = Date.now();
+    const importId = `import-resolve-citation-${timestamp}`;
+    const sourceUnitId = `source-resolve-citation-${timestamp}`;
+    const assetId = `asset-resolve-citation-${timestamp}`;
+    const excerpt =
+      "The Recipient shall record in its financial reports the amount of Match Funding it receives including details of how it is used.";
+    createdIds.add(importId);
+    createdIds.add(sourceUnitId);
+    createdIds.add(assetId);
+
+    await db.collection("contractSourceUnits").insertOne({
+      _id: sourceUnitId,
+      importId,
+      assetId,
+      locatorType: "paragraph",
+      paragraph: 154,
+      section: "Paragraph 154",
+      text: `5.7 ${excerpt}`,
+      createdAt: new Date(),
+    });
+    await db.collection("contractImports").insertOne({
+      _id: importId,
+      name: "Citation resolution",
+      state: "PM_REVIEW",
+      version: 2,
+      ownerId: "usr-maya",
+      createdBy: "usr-maya",
+      approvals: { operational: { approvedBy: "usr-maya" } },
+      proposal: {
+        project: {},
+        obligations: [
+          {
+            id: "obligation-match-funding",
+            title: "Record Match Funding in Financial Reports",
+            description: excerpt,
+            sourceRefs: [],
+          },
+        ],
+        outputs: [],
+        planItems: [],
+        coverage: [],
+        finance: null,
+      },
+      validationIssues: [
+        {
+          code: "AMBIGUOUS_SOURCE_WORDING",
+          severity: "REVIEW_REQUIRED",
+          path: "sourceUnit.warning",
+          message: "Confirm the intended wording",
+          sourceRefs: [],
+        },
+        {
+          code: "MISSING_SOURCE_REFERENCE",
+          severity: "BLOCKER",
+          path: "obligations.0",
+          message: "obligations.0 has no source reference",
+          sourceRefs: [],
+        },
+      ],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const suggestions = await request(app)
+      .get(`/api/contract-imports/${importId}/source-suggestions`)
+      .query({ path: "obligations.0" })
+      .set(as("usr-maya"))
+      .expect(200);
+    assert.equal(suggestions.body.data[0].sourceUnitId, sourceUnitId);
+    assert.equal(suggestions.body.data[0].matchType, "EXACT");
+    assert.equal(suggestions.body.data[0].excerpt, excerpt);
+
+    const resolved = await request(app)
+      .post(`/api/contract-imports/${importId}/actions/resolve-validation`)
+      .set(as("usr-maya"))
+      .send({
+        expectedVersion: 2,
+        path: "obligations.0",
+        decision: "USE_SOURCE",
+        sourceUnitId,
+        reason: "Clause 5.7 directly supports this obligation",
+      })
+      .expect(200);
+
+    assert.equal(resolved.body.data.version, 3);
+    assert.deepEqual(resolved.body.data.approvals, {});
+    assert.equal(
+      resolved.body.data.proposal.obligations[0].sourceRefs[0].sourceUnitId,
+      sourceUnitId,
+    );
+    assert.equal(resolved.body.meta.remainingBlockerCount, 0);
+    assert.equal(
+      resolved.body.data.validationIssues.some(
+        (issue) => issue.code === "AMBIGUOUS_SOURCE_WORDING",
+      ),
+      true,
+    );
+
+    const acknowledged = await request(app)
+      .post(`/api/contract-imports/${importId}/actions/resolve-validation`)
+      .set(as("usr-maya"))
+      .send({
+        expectedVersion: 3,
+        path: "sourceUnit.warning",
+        code: "AMBIGUOUS_SOURCE_WORDING",
+        decision: "ACKNOWLEDGE",
+        reason: "Contract owner reviewed the source wording and recorded the follow-up",
+      })
+      .expect(200);
+    assert.equal(acknowledged.body.data.version, 4);
+    assert.equal(acknowledged.body.data.validationIssues.length, 0);
+    assert.equal(
+      acknowledged.body.data.proposal.reviewDecisions[0].decision,
+      "ACKNOWLEDGE",
+    );
+  });
+
+  test("bulk-accepts plans with the contract creator as default owner", async () => {
+    const importId = `import-bulk-plan-${Date.now()}`;
+    createdIds.add(importId);
+    await db.collection("contractImports").insertOne({
+      _id: importId,
+      name: "Bulk plan review",
+      state: "PM_REVIEW",
+      version: 3,
+      ownerId: "usr-maya",
+      createdBy: "usr-maya",
+      approvals: {},
+      proposal: {
+        project: {
+          startDate: { value: "2025-04-01" },
+          endDate: { value: "2026-03-31" },
+        },
+        planItems: [
+          {
+            id: "plan-bulk-one",
+            name: "Mobilisation",
+            startDate: "2025-04-01",
+            endDate: "2025-04-30",
+            dateBasis: "PROPOSED_WINDOW",
+            reviewStatus: "REVIEW_REQUIRED",
+            ownerId: null,
+            dependencyIds: [],
+            sourceRefs: [],
+          },
+          {
+            id: "plan-bulk-two",
+            name: "Delivery",
+            startDate: "2025-05-01",
+            endDate: "2026-03-01",
+            dateBasis: "PROPOSED_WINDOW",
+            reviewStatus: "REVIEW_REQUIRED",
+            ownerId: "usr-edwin",
+            dependencyIds: [],
+            sourceRefs: [],
+          },
+          {
+            id: "plan-bulk-precondition",
+            name: "Prepare platform before delivery",
+            workstream: "Mobilisation",
+            startDate: null,
+            endDate: null,
+            dateBasis: "HUMAN_REQUIRED",
+            reviewStatus: "REVIEW_REQUIRED",
+            ownerId: null,
+            dependencyIds: [],
+            sourceRefs: [],
+          },
+        ],
+      },
+      validationIssues: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    await request(app)
+      .post(`/api/contract-imports/${importId}/actions/accept-all-plans`)
+      .set(as("usr-hannah"))
+      .send({ expectedVersion: 3 })
+      .expect(403);
+
+    const accepted = await request(app)
+      .post(`/api/contract-imports/${importId}/actions/accept-all-plans`)
+      .set(as("usr-maya"))
+      .send({
+        expectedVersion: 3,
+        reason: "Contract owner accepted the complete delivery plan",
+      })
+      .expect(200);
+
+    assert.equal(accepted.body.meta.acceptedCount, 3);
+    assert.equal(accepted.body.meta.assignedCount, 2);
+    assert.equal(accepted.body.meta.confirmedCount, 2);
+    assert.equal(accepted.body.meta.unresolvedCount, 1);
+    assert.equal(accepted.body.data.proposal.planItems[0].ownerId, "usr-maya");
+    assert.equal(accepted.body.data.proposal.planItems[1].ownerId, "usr-edwin");
+    assert.equal(accepted.body.data.proposal.planItems[2].ownerId, "usr-maya");
+
+    const excluded = await request(app)
+      .patch(`/api/contract-imports/${importId}/proposal`)
+      .set(as("usr-maya"))
+      .send({
+        expectedVersion: accepted.body.data.version,
+        patch: {
+          planItemResolution: {
+            index: 2,
+            decision: "EXCLUDED",
+            name: "Prepare platform before delivery",
+            workstream: "Mobilisation",
+            ownerId: "usr-maya",
+            startDate: "",
+            endDate: "",
+            dependencyIds: [],
+            reviewNote: "This is a pre-project condition, not funded delivery",
+          },
+        },
+      })
+      .expect(200);
+
+    assert.equal(
+      excluded.body.data.proposal.planItems[2].reviewStatus,
+      "EXCLUDED",
+    );
+    assert.equal(excluded.body.data.proposal.planItems[2].startDate, null);
+    assert.equal(excluded.body.data.proposal.planItems[2].endDate, null);
   });
 
   test("extracts, reviews and atomically materializes a contract", async () => {
@@ -157,6 +645,7 @@ describe("contract intelligence API", { concurrency: false }, () => {
     const importId = created.body.data._id;
     createdIds.add(importId);
     assert.equal(created.body.data.state, "UPLOADED");
+    assert.equal(created.body.data.ownerId, "usr-maya");
 
     const started = await request(app)
       .post(`/api/contract-imports/${importId}/actions/start`)
@@ -241,15 +730,51 @@ describe("contract intelligence API", { concurrency: false }, () => {
             },
           ],
         },
-      })
+    })
       .expect(200);
     assert.equal(started.body.data.state, "PM_REVIEW");
+    assert.equal(
+      started.body.data.proposal.planItems.every(
+        (item) => item.ownerId === "usr-maya",
+      ),
+      true,
+    );
+    const canonicalSpec = await db
+      .collection("contractProjectSpecs")
+      .findOne({ importId, proposalVersion: started.body.data.version });
+    assert.equal(canonicalSpec.schemaVersion, "contract-project-spec-v1");
+    assert.equal(canonicalSpec.importId, importId);
+    assert.equal(canonicalSpec.review.verdict, "NOT_RUN");
+    assert.equal(started.body.data.canonicalSpecId, canonicalSpec._id);
+
+    const correctedReportingLine = await request(app)
+      .patch(`/api/contract-imports/${importId}/proposal`)
+      .set(as("usr-maya"))
+      .send({
+        expectedVersion: started.body.data.version,
+        patch: {
+          project: {
+            reportingToId: {
+              ...started.body.data.proposal.project.reportingToId,
+              value: "usr-hannah",
+              status: "EXPLICIT",
+              resolution: null,
+              reviewNote: "Corrected by the contract owner",
+            },
+          },
+        },
+      })
+      .expect(200);
+    assert.equal(
+      correctedReportingLine.body.data.proposal.project.reportingToId.value,
+      "usr-hannah",
+    );
 
     const linkedOutput = await request(app)
       .patch(`/api/contract-imports/${importId}/proposal`)
       .set(as("usr-maya"))
       .send({
-        expectedVersion: started.body.data.version,
+        expectedVersion: correctedReportingLine.body.data.version,
         patch: {
           sourceLink: {
             section: "output",
@@ -307,35 +832,50 @@ describe("contract intelligence API", { concurrency: false }, () => {
     );
 
     await request(app)
-      .post(`/api/contract-imports/${importId}/actions/approve-operational`)
+      .post(`/api/contract-imports/${importId}/actions/approve-and-create`)
       .set(as("usr-maya"))
       .send({ expectedVersion: started.body.data.version })
       .expect(409);
 
-    const operational = await request(app)
-      .post(`/api/contract-imports/${importId}/actions/approve-operational`)
+    await request(app)
+      .post(`/api/contract-imports/${importId}/actions/approve-and-create`)
+      .set(as("usr-hannah"))
+      .send({ expectedVersion: reviewedCoverage.body.data.version })
+      .expect(403);
+
+    const ownerApproval = await request(app)
+      .post(`/api/contract-imports/${importId}/actions/approve-and-create`)
       .set(as("usr-maya"))
       .send({ expectedVersion: reviewedCoverage.body.data.version })
       .expect(200);
-    assert.equal(operational.body.data.state, "IMPACT_REVIEW");
+    assert.equal(ownerApproval.body.data.state, "ACTIVE");
+    assert.equal(ownerApproval.body.data.reviewMode, "OWNER_LED");
+    assert.equal(
+      ownerApproval.body.data.approvals.operational.actorId,
+      "usr-maya",
+    );
+    assert.equal(ownerApproval.body.data.approvals.impact.actorId, "usr-maya");
+    assert.ok(ownerApproval.body.data.projectId);
+    createdIds.add(ownerApproval.body.data.projectId);
 
-    await request(app)
-      .post(`/api/contract-imports/${importId}/actions/approve-impact`)
-      .set(as("usr-maya"))
-      .send({ expectedVersion: operational.body.data.version })
-      .expect(403);
-
-    const impact = await request(app)
-      .post(`/api/contract-imports/${importId}/actions/approve-impact`)
+    const oversightView = await request(app)
+      .get(`/api/contract-imports/${importId}`)
       .set(as("usr-hannah"))
-      .send({ expectedVersion: operational.body.data.version })
       .expect(200);
-    assert.equal(impact.body.data.state, "ACTIVE");
-    assert.ok(impact.body.data.projectId);
-    createdIds.add(impact.body.data.projectId);
+    assert.equal(oversightView.body.data.state, "ACTIVE");
+
+    const ownerAudit = await db.collection("auditEvents").findOne({
+      action: "contract.approve.owner",
+      resourceId: importId,
+    });
+    assert.equal(ownerAudit.actorId, "usr-maya");
+    assert.deepEqual(ownerAudit.details.reviewScopes, [
+      "operational",
+      "impact",
+    ]);
 
     const project = await db.collection("projects").findOne({
-      _id: impact.body.data.projectId,
+      _id: ownerApproval.body.data.projectId,
     });
     assert.equal(project.name, "Founder Growth Programme");
     const commitment = await db.collection("eventCommitments").findOne({

@@ -7,6 +7,8 @@ import {
   buildReschedulePreview,
   calculateCriticalPath,
   evaluateEventCompletion,
+  getCriticalPathProjection,
+  normalizePlanOwnership,
 } from "./delivery-intelligence.mjs";
 import { buildWorkbookProjection } from "./workbook-service.mjs";
 import {
@@ -66,7 +68,15 @@ const workbookFieldSchemas = {
 const planSchema = z
   .object({
     name: z.string().trim().min(2).max(300),
-    kind: z.enum(["Workstream", "Deliverable", "Milestone"]),
+    kind: z.enum([
+      "Workstream",
+      "Deliverable",
+      "Activity",
+      "Recurring process",
+      "Control",
+      "External dependency",
+      "Milestone",
+    ]),
     workstream: z.string().trim().min(1).max(160),
     ownerId: id,
     startDate: dateish,
@@ -87,7 +97,17 @@ const planSchema = z
       .enum(["event", "eventCommitment", "output", "report"])
       .nullish(),
     linkedRecordId: id.nullish(),
-    dateBasis: z.enum(["EXACT", "ESTIMATED", "USER_SET"]).default("USER_SET"),
+    dateBasis: z
+      .enum([
+        "EXACT",
+        "ESTIMATED",
+        "SOURCE_RELATIVE",
+        "PROPOSED_WINDOW",
+        "HUMAN_REQUIRED",
+        "USER_CONFIRMED",
+        "USER_SET",
+      ])
+      .default("USER_SET"),
     expectedVersion: z.number().int().nonnegative().optional(),
   })
   .refine((value) => value.endDate >= value.startDate, {
@@ -194,13 +214,19 @@ async function projectPlanItems(db, project) {
     .find({ projectId: project._id, archived: { $ne: true } })
     .sort({ startDate: 1, endDate: 1 })
     .toArray();
-  if (items.length) return items;
-  return (project.planItems || []).map((item) => ({
-    ...item,
-    _id: item.id,
-    projectId: project._id,
-    legacy: true,
-  }));
+  if (items.length)
+    return items.map((item) => normalizePlanOwnership(item, project));
+  return (project.planItems || []).map((item) =>
+    normalizePlanOwnership(
+      {
+        ...item,
+        _id: item.id,
+        projectId: project._id,
+        legacy: true,
+      },
+      project,
+    ),
+  );
 }
 
 function assertAcyclic(items) {
@@ -260,6 +286,8 @@ async function workbookInput(db, projectId) {
     finance,
     commitments,
     tasks,
+    targetProfile,
+    contractControls,
   ] = await Promise.all([
     db
       .collection("contractObligations")
@@ -291,6 +319,14 @@ async function workbookInput(db, projectId) {
       .collection("tasks")
       .find({ projectId, archived: { $ne: true } })
       .toArray(),
+    db
+      .collection("projectTargetProfiles")
+      .find({ projectId, archived: { $ne: true } })
+      .toArray(),
+    db
+      .collection("projectContractControls")
+      .find({ projectId, archived: { $ne: true } })
+      .toArray(),
   ]);
   const organisationIds = [
     project.organisationId,
@@ -316,6 +352,8 @@ async function workbookInput(db, projectId) {
     finance,
     commitments,
     tasks,
+    targetProfile,
+    contractControls,
     enterprises,
   };
 }
@@ -350,16 +388,65 @@ export function createDeliveryRouter(db) {
       .findOne({ _id: req.params.id, archived: { $ne: true } });
     if (!project) return res.status(404).json({ error: "Project not found" });
     const data = await projectPlanItems(db, project);
-    const criticalPathIds = calculateCriticalPath(
-      data.map((item) => ({ ...item, id: item._id || item.id })),
-    );
     const baseline = await db
       .collection("projectPlanBaselines")
       .find({ projectId: project._id })
       .sort({ version: -1 })
       .limit(1)
       .next();
-    res.json({ data, meta: { criticalPathIds, baseline } });
+    const criticalPath = getCriticalPathProjection(
+      data.map((item) => ({ ...item, id: item._id || item.id })),
+      baseline,
+    );
+    res.json({
+      data,
+      meta: {
+        criticalPathIds: criticalPath.ids,
+        criticalPathStatus: criticalPath.status,
+        baseline,
+      },
+    });
+  });
+
+  router.get("/projects/:id/plan-intelligence", async (req, res) => {
+    const actor = await actorFrom(req, db);
+    if (!can(actor.role, "read", "projects"))
+      return res.status(403).json({ error: "Not permitted" });
+    const project = await db
+      .collection("projects")
+      .findOne({ _id: req.params.id, archived: { $ne: true } });
+    if (!project) return res.status(404).json({ error: "Project not found" });
+    const [targetProfile, contractControls, manifest] = await Promise.all([
+      db
+        .collection("projectTargetProfiles")
+        .find({ projectId: project._id, archived: { $ne: true } })
+        .sort({ metricType: 1, metric: 1 })
+        .toArray(),
+      db
+        .collection("projectContractControls")
+        .find({ projectId: project._id, archived: { $ne: true } })
+        .sort({ category: 1, title: 1 })
+        .toArray(),
+      project.contractImportId
+        ? db
+            .collection("contractSourceManifests")
+            .findOne({ importId: project.contractImportId })
+        : null,
+    ]);
+    res.json({
+      data: { targetProfile, contractControls },
+      meta: {
+        sourcePackage: manifest
+          ? {
+              status: manifest.complete ? "COMPLETE" : "PARTIAL",
+              uploadedAssetCount: manifest.uploadedAssetCount,
+              embeddedAssetCount: manifest.embeddedAssetCount,
+              unreadableEmbeddedObjectCount:
+                manifest.unreadableEmbeddedObjectCount,
+            }
+          : null,
+      },
+    });
   });
 
   router.post("/projects/:id/plan-items", async (req, res) => {
@@ -383,6 +470,7 @@ export function createDeliveryRouter(db) {
       ...input,
       expectedVersion: undefined,
       projectId: project._id,
+      ownerAssignmentBasis: "HUMAN_ASSIGNED",
       version: 1,
       createdAt: now,
       updatedAt: now,
@@ -432,6 +520,7 @@ export function createDeliveryRouter(db) {
         $set: {
           ...input,
           expectedVersion: undefined,
+          ownerAssignmentBasis: "HUMAN_ASSIGNED",
           updatedAt: new Date(),
           updatedBy: actor._id,
         },

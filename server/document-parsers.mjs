@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { get } from "@vercel/blob";
+import CFB from "cfb";
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import mammoth from "mammoth";
@@ -104,8 +105,190 @@ async function assertSafeOpenXml(buffer) {
     throw new Error("OpenXML package exceeds the decompression safety limit");
 }
 
-async function parseDocx(asset, buffer) {
+const DOCX_MIME =
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const XLSX_MIME =
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const OUTLOOK_MIME = "application/vnd.ms-outlook";
+const OLE_SIGNATURE = Buffer.from([
+  0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1,
+]);
+
+function openXmlMime(buffer) {
+  if (!Buffer.from(buffer).subarray(0, 4).equals(Buffer.from("PK\u0003\u0004")))
+    return null;
+  const head = Buffer.from(buffer).subarray(0, 128 * 1024).toString("latin1");
+  if (head.includes("word/document.xml")) return DOCX_MIME;
+  if (head.includes("xl/workbook.xml")) return XLSX_MIME;
+  return null;
+}
+
+function compoundFilePackage(buffer) {
+  if (!Buffer.from(buffer).subarray(0, 8).equals(OLE_SIGNATURE)) return null;
+  const compound = CFB.read(buffer, { type: "buffer" });
+  const packaged = CFB.find(compound, "Package");
+  if (packaged?.content?.length) return Buffer.from(packaged.content);
+  return null;
+}
+
+function embeddedOutlookMessage(buffer) {
+  if (!Buffer.from(buffer).subarray(0, 8).equals(OLE_SIGNATURE)) return null;
+  const outer = CFB.read(buffer, { type: "buffer" });
+  const native = CFB.find(outer, "\u0001Ole10Native");
+  if (!native?.content?.length) return null;
+  const content = Buffer.from(native.content);
+  const offset = content.indexOf(OLE_SIGNATURE);
+  return offset >= 0 ? content.subarray(offset) : null;
+}
+
+function messageProperty(compound, tag) {
+  const unicode = CFB.find(compound, `__substg1.0_${tag}001F`);
+  if (unicode?.content?.length)
+    return Buffer.from(unicode.content)
+      .toString("utf16le")
+      .replaceAll("\u0000", "")
+      .trim();
+  const ansi = CFB.find(compound, `__substg1.0_${tag}001E`);
+  if (!ansi?.content?.length) return "";
+  return new TextDecoder("windows-1252")
+    .decode(Buffer.from(ansi.content))
+    .replaceAll("\u0000", "")
+    .trim();
+}
+
+function parseOutlookMessage(asset, buffer) {
+  const messageBuffer = embeddedOutlookMessage(buffer) || buffer;
+  if (!Buffer.from(messageBuffer).subarray(0, 8).equals(OLE_SIGNATURE))
+    throw new Error("Embedded Outlook message has no readable compound payload");
+  const message = CFB.read(messageBuffer, { type: "buffer" });
+  const subject = messageProperty(message, "0037");
+  const body = messageProperty(message, "1000");
+  if (!subject && !body)
+    throw new Error("Embedded Outlook message contains no readable text body");
+  const blocks = [
+    subject
+      ? {
+          locatorType: "message_subject",
+          paragraph: 1,
+          section: "Email subject",
+          text: subject,
+        }
+      : null,
+    body
+      ? {
+          locatorType: "message_body",
+          paragraph: subject ? 2 : 1,
+          section: "Email body",
+          text: body.replace(/\s+/g, " ").trim(),
+        }
+      : null,
+  ].filter(Boolean);
+  return {
+    assetId: asset._id,
+    assetName: asset.name,
+    mimeType: OUTLOOK_MIME,
+    parentAssetId: asset.parentAssetId || null,
+    embeddedPath: asset.embeddedPath || null,
+    blocks,
+    sourceAccounting: {
+      complete: true,
+      paragraphCount: blocks.length,
+      messageSubjectPresent: Boolean(subject),
+      messageBodyPresent: Boolean(body),
+    },
+  };
+}
+
+function safeEmbeddedName(parentAsset, path, mimeType, index) {
+  const extension =
+    mimeType === DOCX_MIME ? "docx" : mimeType === XLSX_MIME ? "xlsx" : "msg";
+  const stem = String(parentAsset.name || "document")
+    .replace(/\.docx$/i, "")
+    .slice(0, 120);
+  return `${stem} / embedded ${index + 1} (${path.split("/").at(-1)}).${extension}`;
+}
+
+async function extractEmbeddedOpenXml(asset, archive) {
+  const entries = Object.keys(archive.files)
+    .filter((path) => /^word\/embeddings\/[^/]+$/i.test(path))
+    .sort();
+  const embeddedDocuments = [];
+  const embeddedObjects = [];
+  for (const [index, path] of entries.entries()) {
+    const raw = await archive.file(path).async("nodebuffer");
+    let packageBuffer = raw;
+    let reason = null;
+    try {
+      packageBuffer = compoundFilePackage(raw) || raw;
+    } catch (error) {
+      reason = `Embedded compound file could not be opened: ${error.message}`;
+    }
+    const outlookBuffer = !reason && embeddedOutlookMessage(raw);
+    const mimeType =
+      (!reason && openXmlMime(packageBuffer)) ||
+      (outlookBuffer ? OUTLOOK_MIME : null);
+    if (!mimeType) {
+      embeddedObjects.push({
+        path,
+        status: "REVIEW_REQUIRED",
+        mimeType: null,
+        reason:
+          reason ||
+          "Embedded object uses an unsupported format and was not sent to the language model",
+      });
+      continue;
+    }
+    const childAsset = {
+      _id: `${asset._id}::embedded-${index + 1}`,
+      name: safeEmbeddedName(asset, path, mimeType, index),
+      mimeType,
+      size: packageBuffer.length,
+      parentAssetId: asset._id,
+      embeddedPath: path,
+    };
+    try {
+      const parsed =
+        mimeType === DOCX_MIME
+          ? await parseDocx(childAsset, packageBuffer, false)
+          : mimeType === XLSX_MIME
+            ? await parseXlsx(childAsset, packageBuffer)
+            : parseOutlookMessage(childAsset, raw);
+      embeddedDocuments.push({
+        ...parsed,
+        parentAssetId: asset._id,
+        embeddedPath: path,
+      });
+      embeddedObjects.push({
+        path,
+        assetId: childAsset._id,
+        assetName: childAsset.name,
+        status: parsed.sourceAccounting?.complete
+          ? "EXTRACTED"
+          : "REVIEW_REQUIRED",
+        mimeType,
+        reason: parsed.sourceAccounting?.complete
+          ? null
+          : "Embedded document exceeded a parser safety limit",
+      });
+    } catch (error) {
+      embeddedObjects.push({
+        path,
+        assetId: childAsset._id,
+        assetName: childAsset.name,
+        status: "REVIEW_REQUIRED",
+        mimeType,
+        reason: `Embedded document could not be parsed: ${error.message}`,
+      });
+    }
+  }
+  return { embeddedDocuments, embeddedObjects };
+}
+
+async function parseDocx(asset, buffer, includeEmbedded = true) {
   await assertSafeOpenXml(buffer);
+  const archive = includeEmbedded
+    ? await JSZip.loadAsync(buffer, { checkCRC32: true, createFolders: false })
+    : null;
   const [raw, html] = await Promise.all([
     mammoth.extractRawText({ buffer }),
     mammoth.convertToHtml({ buffer }),
@@ -147,16 +330,30 @@ async function parseDocx(asset, buffer) {
       ),
     }))
     .filter((item) => item.text);
+  const embedded = archive
+    ? await extractEmbeddedOpenXml(asset, archive)
+    : { embeddedDocuments: [], embeddedObjects: [] };
+  const unreadableEmbeddedObjectCount = embedded.embeddedObjects.filter(
+    (item) => item.status !== "EXTRACTED",
+  ).length;
   return {
     assetId: asset._id,
+    assetName: asset.name,
     mimeType: asset.mimeType,
+    parentAssetId: asset.parentAssetId || null,
+    embeddedPath: asset.embeddedPath || null,
     blocks,
     tables,
+    embeddedDocuments: embedded.embeddedDocuments,
     structuralHtml: html.value.slice(0, 500_000),
     sourceAccounting: {
-      complete: true,
+      complete: unreadableEmbeddedObjectCount === 0,
       paragraphCount: blocks.length,
       tableCount: tables.length,
+      embeddedObjectCount: embedded.embeddedObjects.length,
+      parsedEmbeddedObjectCount: embedded.embeddedDocuments.length,
+      unreadableEmbeddedObjectCount,
+      embeddedObjects: embedded.embeddedObjects,
     },
   };
 }
@@ -205,7 +402,10 @@ async function parseXlsx(asset, buffer) {
   }
   return {
     assetId: asset._id,
+    assetName: asset.name,
     mimeType: asset.mimeType,
+    parentAssetId: asset.parentAssetId || null,
+    embeddedPath: asset.embeddedPath || null,
     sheets,
     sourceAccounting: {
       complete: workbook.worksheets.length <= 30 && truncatedSheetCount === 0,
@@ -245,8 +445,33 @@ export async function parseAssetBuffer(asset, buffer) {
   throw new Error(`Unsupported contract asset type ${asset.mimeType}`);
 }
 
+export function flattenParsedDocuments(parsedDocuments = []) {
+  const flattened = [];
+  const visit = (document) => {
+    flattened.push(document);
+    for (const embedded of document.embeddedDocuments || []) visit(embedded);
+  };
+  for (const document of parsedDocuments) visit(document);
+  return flattened;
+}
+
+export function embeddedAssetsFromParsedDocuments(parsedDocuments = []) {
+  return flattenParsedDocuments(parsedDocuments)
+    .filter((document) => document.parentAssetId)
+    .map((document) => ({
+      _id: document.assetId,
+      name:
+        document.assetName ||
+        `${document.parentAssetId} / ${document.embeddedPath}`,
+      mimeType: document.mimeType,
+      parentAssetId: document.parentAssetId,
+      embeddedPath: document.embeddedPath,
+      virtual: true,
+    }));
+}
+
 export function parsedPackageText(parsedDocuments) {
-  return parsedDocuments
+  return flattenParsedDocuments(parsedDocuments)
     .map((document) => {
       if (document.pages)
         return document.pages

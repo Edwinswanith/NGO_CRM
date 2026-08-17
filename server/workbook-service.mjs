@@ -79,6 +79,16 @@ export function buildWorkbookProjection(input) {
         rows: input.obligations,
       },
       { id: "plan", name: "Plan and Milestones", rows: input.planItems },
+      {
+        id: "targets",
+        name: "Targets",
+        rows: input.targetProfile || [],
+      },
+      {
+        id: "controls",
+        name: "PM Controls",
+        rows: input.contractControls || [],
+      },
       { id: "events", name: "Events", rows: input.events },
       { id: "attendance", name: "Event Attendance", rows: input.attendance },
       { id: "enterprises", name: "Enterprises", rows: input.enterprises || [] },
