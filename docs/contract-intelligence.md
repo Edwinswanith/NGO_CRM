@@ -2,6 +2,8 @@
 
 This document describes the implemented contract-to-delivery workflow. It is an implementation-control document, not a claim that the feature is safe to enable before the production gates are met.
 
+For the future typed CIR, deterministic PlanGraph and numbered release programme, see [Contract Intelligence v2 target architecture](ARCHITECTURE.md). Target requirements in that document are not implemented merely because they are documented.
+
 ## System boundary
 
 The CRM remains the source of truth. Contracts and supporting files are private assets; Gemini produces versioned proposals only. A proposal cannot create a project, Gantt item, event, workbook definition, output or report value until the accountable contract owner reviews and approves the current proposal version.

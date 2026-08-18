@@ -33,7 +33,7 @@ Implemented capabilities include:
 - global search, filters, responsive navigation, empty/loading/error states and accessible field validation;
 - light visual language with white and cool-grey surfaces, navy content and pale-teal active navigation;
 - Vite/React frontend, Express API and Vercel-ready routing.
-- private contract-package ingestion with loss-accounted source units, five Gemini specialists, deterministic citation checks and two-person approval;
+- private contract-package ingestion with loss-accounted source units, six Gemini specialists, deterministic citation checks and owner-controlled approval;
 - collection-based Gantt planning with immutable baselines, critical path and explicit downstream rescheduling;
 - event commitments, aggregate attendance, restricted participant mode and evidence-gated completion;
 - live CRM workbook projections plus validated dynamic and Medilink/UKSPF XLSX exports;
@@ -192,7 +192,8 @@ Before any production launch:
 
 ## Documentation
 
-- [Architecture](docs/architecture.md)
+- [Contract Intelligence v2 target architecture](docs/ARCHITECTURE.md)
+- [Current application architecture](docs/current-architecture.md)
 - [Database and API](docs/database.md)
 - [Testing and five-persona validation](docs/testing.md)
 - [GitHub, Vercel and security](docs/deployment.md)
