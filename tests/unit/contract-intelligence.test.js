@@ -7,6 +7,7 @@ import {
   buildCompositeConfidence,
   buildContractProposal,
   confirmDatedPlanItems,
+  detachExcludedPlanDependencies,
   getApprovalBlockers,
   planItemRequiresReview,
   orderDocumentPackage,
@@ -478,6 +479,29 @@ describe("contract intelligence safeguards", () => {
     ).toContain("Resolve extraction issue: UNCLASSIFIED_SOURCE_ASSET");
   });
 
+  it("requires one accountable manager but allows optional lead and reporting mappings", () => {
+    const proposal = buildContractProposal({
+      project: {
+        name: "Founder Growth Programme",
+        type: "Business support",
+        startDate: "2026-04-01",
+        endDate: "2027-03-31",
+        description: "Founder support",
+        managerId: "usr-maya",
+      },
+    });
+
+    const blockers = getApprovalBlockers(proposal, "operational");
+    expect(blockers).not.toContain("Resolve project field: leadId");
+    expect(blockers).not.toContain("Resolve project field: reportingToId");
+
+    proposal.project.managerId.value = null;
+    proposal.project.managerId.status = "MISSING";
+    expect(getApprovalBlockers(proposal, "operational")).toContain(
+      "Resolve project field: managerId",
+    );
+  });
+
   it("requires a finance source only when finance terms were actually extracted", () => {
     const base = {
       coverage: [
@@ -572,6 +596,15 @@ describe("contract intelligence safeguards", () => {
         endDate: "2025-04-01",
         dateBasis: "EXACT",
         reviewStatus: "NOT_REQUIRED",
+      }),
+    ).toBe(false);
+    expect(
+      planItemRequiresReview({
+        name: "Accepted unscheduled activity",
+        startDate: null,
+        endDate: null,
+        dateBasis: "UNSCHEDULED",
+        reviewStatus: "CONFIRMED",
       }),
     ).toBe(false);
     expect(
@@ -806,6 +839,100 @@ describe("contract intelligence safeguards", () => {
     expect(completion.dependencyIds).not.toContain(review.id);
   });
 
+  it("downgrades a full-project activity span when the activity citation has no dates", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "mentoring",
+          title: "Deliver mentoring support",
+          workstream: "Business support",
+          kind: "RECURRING_PROCESS",
+          timingBasis: "EXACT_DATE",
+          startDate: "2025-04-01",
+          endDate: "2026-03-31",
+          timingRationale: "Use the overall supported project period.",
+          sourceRefs: [
+            {
+              ...sourceRef,
+              excerpt:
+                "Provide tailored mentoring support to eligible businesses.",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(proposal.planItems[0]).toMatchObject({
+      startDate: "2025-04-01",
+      endDate: "2026-03-31",
+      dateBasis: "PROJECT_PERIOD_DERIVED",
+      assertionType: "DERIVED",
+      reviewStatus: "REVIEW_REQUIRED",
+    });
+  });
+
+  it("preserves exact activity dates only when its own citation states them", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "delivery-window",
+          title: "Deliver business support",
+          workstream: "Business support",
+          kind: "ACTIVITY",
+          timingBasis: "EXACT_DATE",
+          startDate: "2025-04-01",
+          endDate: "2026-03-31",
+          sourceRefs: [
+            {
+              ...sourceRef,
+              excerpt:
+                "Business support will be delivered from 1 April 2025 to 31 March 2026.",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(proposal.planItems[0]).toMatchObject({
+      dateBasis: "EXACT",
+      assertionType: "EXPLICIT",
+      reviewStatus: "NOT_REQUIRED",
+    });
+  });
+
+  it("removes unsupported activity dates that are not project boundaries", () => {
+    const proposal = buildContractProposal({
+      project: { startDate: "2025-04-01", endDate: "2026-03-31" },
+      operationalActivities: [
+        {
+          activityKey: "unsupported-window",
+          title: "Deliver specialist workshops",
+          workstream: "Business support",
+          kind: "ACTIVITY",
+          timingBasis: "EXACT_DATE",
+          startDate: "2025-07-01",
+          endDate: "2025-09-30",
+          sourceRefs: [
+            {
+              ...sourceRef,
+              excerpt: "Deliver specialist workshops to eligible businesses.",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(proposal.planItems[0]).toMatchObject({
+      startDate: null,
+      endDate: null,
+      dateBasis: "HUMAN_REQUIRED",
+      assertionType: "PLANNING_ASSUMPTION",
+      reviewStatus: "REVIEW_REQUIRED",
+    });
+  });
+
   it("bulk-confirms only dated plan assumptions", () => {
     const reviewedAt = new Date("2026-08-12T12:00:00.000Z");
     const result = confirmDatedPlanItems(
@@ -847,7 +974,7 @@ describe("contract intelligence safeguards", () => {
     expect(result.planItems[2].dateBasis).toBe("EXACT");
   });
 
-  it("accepts all eligible plans with the creator as the default owner", () => {
+  it("accepts proposed dates and preserves undated plans as explicit unscheduled work", () => {
     const reviewedAt = new Date("2026-08-17T09:00:00.000Z");
     const result = acceptAllPlanItems(
       [
@@ -890,8 +1017,8 @@ describe("contract intelligence safeguards", () => {
     expect(result).toMatchObject({
       acceptedCount: 3,
       assignedCount: 2,
-      confirmedCount: 1,
-      unresolvedCount: 1,
+      confirmedCount: 3,
+      unresolvedCount: 0,
     });
     expect(result.planItems[0]).toMatchObject({
       ownerId: "usr-maya",
@@ -903,8 +1030,27 @@ describe("contract intelligence safeguards", () => {
     expect(result.planItems[1].ownerId).toBe("usr-edwin");
     expect(result.planItems[2]).toMatchObject({
       ownerId: "usr-maya",
-      reviewStatus: "REVIEW_REQUIRED",
+      dateBasis: "UNSCHEDULED",
+      reviewStatus: "CONFIRMED",
     });
     expect(result.planItems[3].ownerId).toBeNull();
+  });
+
+  it("removes an excluded plan item from every dependent activity", () => {
+    const result = detachExcludedPlanDependencies(
+      [
+        { id: "precondition", dependencyIds: [] },
+        { id: "delivery", dependencyIds: ["precondition"] },
+        { id: "reporting", dependencyIds: ["delivery", "precondition"] },
+      ],
+      "precondition",
+    );
+
+    expect(result.detachedDependencyCount).toBe(2);
+    expect(result.planItems).toEqual([
+      { id: "precondition", dependencyIds: [] },
+      { id: "delivery", dependencyIds: [] },
+      { id: "reporting", dependencyIds: ["delivery"] },
+    ]);
   });
 });

@@ -2,19 +2,39 @@ import { describe, expect, it } from "vitest";
 import {
   buildTimelineTicks,
   getPlanStats,
+  getPlanEvidenceStats,
   getTimelineWindow,
   hasPlanDates,
+  isDateWithinWindow,
+  planDateEvidence,
   positionPlanItem,
+  runtimeToday,
+  scheduleHealthLabel,
 } from "../../src/lib/gantt.js";
 
 describe("project Gantt helpers", () => {
   it("uses the current delivery window for an active project", () => {
     expect(
-      getTimelineWindow({
-        startDate: "2026-06-01",
-        dueDate: "2026-09-30",
-      }),
+      getTimelineWindow(
+        {
+          startDate: "2026-06-01",
+          dueDate: "2026-09-30",
+        },
+        "2026-08-03",
+      ),
     ).toEqual({ start: "2026-08-03", end: "2026-09-30" });
+  });
+
+  it("uses an injected clock instead of a fixed demo date", () => {
+    expect(runtimeToday(new Date("2027-02-04T17:00:00.000Z"))).toBe(
+      "2027-02-04",
+    );
+    expect(isDateWithinWindow("2026-08-03", "2026-08-01", "2026-08-31")).toBe(
+      true,
+    );
+    expect(isDateWithinWindow("2026-09-01", "2026-08-01", "2026-08-31")).toBe(
+      false,
+    );
   });
 
   it("keeps schedule bars inside the visible date range", () => {
@@ -80,5 +100,83 @@ describe("project Gantt helpers", () => {
 
     expect(hasPlanDates(item)).toBe(false);
     expect(positionPlanItem(item, "2025-04-01", "2026-03-31")).toBeNull();
+  });
+
+  it("does not call a new unstarted plan healthy", () => {
+    expect(
+      scheduleHealthLabel(
+        [
+          {
+            kind: "Activity",
+            status: "Planned",
+            progress: 0,
+            dependencyIds: [],
+          },
+        ],
+        null,
+      ),
+    ).toEqual({ label: "Schedule not started", tone: "neutral" });
+  });
+
+  it("distinguishes contractual, derived, confirmed and unsupported dates", () => {
+    const project = { startDate: "2025-04-01", dueDate: "2026-03-31" };
+    const exact = {
+      startDate: "2025-04-01",
+      endDate: "2026-03-31",
+      dateBasis: "EXACT",
+      sourceRefs: [
+        { excerpt: "Delivery runs from 1 April 2025 to 31 March 2026." },
+      ],
+    };
+    const derived = {
+      startDate: "2025-04-01",
+      endDate: "2026-03-31",
+      dateBasis: "EXACT",
+      sourceRefs: [{ excerpt: "Provide mentoring support." }],
+    };
+    const confirmed = {
+      startDate: "2025-06-01",
+      endDate: "2025-08-31",
+      dateBasis: "USER_CONFIRMED",
+      sourceRefs: [],
+    };
+    const unsupported = {
+      startDate: "2025-07-01",
+      endDate: "2025-09-30",
+      dateBasis: "EXACT",
+      sourceRefs: [{ excerpt: "Deliver workshops." }],
+    };
+
+    expect(planDateEvidence(exact, project)).toMatchObject({
+      basis: "EXACT",
+      label: "Contract date",
+      trustworthy: true,
+    });
+    expect(planDateEvidence(derived, project)).toMatchObject({
+      basis: "PROJECT_PERIOD_DERIVED",
+      label: "Derived from project period",
+      trustworthy: true,
+      requiresConfirmation: true,
+    });
+    expect(planDateEvidence(confirmed, project)).toMatchObject({
+      basis: "USER_CONFIRMED",
+      label: "Human confirmed",
+      trustworthy: true,
+    });
+    expect(planDateEvidence(unsupported, project)).toMatchObject({
+      basis: "UNSUPPORTED",
+      label: "Date evidence missing",
+      trustworthy: false,
+    });
+    expect(
+      getPlanEvidenceStats([exact, derived, confirmed, unsupported], project),
+    ).toEqual({
+      contractual: 1,
+      derived: 1,
+      confirmed: 1,
+      unscheduled: 1,
+      sourceBackedDependencies: 0,
+      humanConfirmedDependencies: 0,
+    });
   });
 });

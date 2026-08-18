@@ -22,6 +22,7 @@ import { EventDetailPage } from "../../src/pages/EventDetailPage.jsx";
 import { ProjectDetailPage } from "../../src/pages/ProjectDetailPage.jsx";
 import { ContractImportsPage } from "../../src/pages/ContractImportsPage.jsx";
 import { GanttPlan } from "../../src/components/GanttPlan.jsx";
+import { ValidationResolutionDrawer } from "../../src/components/ValidationResolutionDrawer.jsx";
 import {
   ProjectControls,
   ProjectTargets,
@@ -31,6 +32,43 @@ import {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+describe("contract validation resolution", () => {
+  it("offers one audited action for a documented source-value discrepancy", () => {
+    const onSubmit = vi.fn();
+    render(
+      <ValidationResolutionDrawer
+        open
+        issue={{
+          code: "SOURCE_VALUE_CONFLICT",
+          severity: "BLOCKER",
+          path: "targetProfile.0",
+          message: "Annual and quarterly totals differ",
+        }}
+        targetLabel="Annual Grant Award"
+        suggestions={[]}
+        onClose={() => {}}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(
+      screen.getByText("Accept the documented discrepancy"),
+    ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Decision reason"), {
+      target: {
+        value: "Keep both cited totals and record the one pound difference",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save resolution" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        decision: "ACCEPT_DISCREPANCY",
+        path: "targetProfile.0",
+      }),
+    );
+  });
 });
 
 describe("contract package deletion", () => {
@@ -367,8 +405,89 @@ describe("shared product UI", () => {
     );
 
     expect(screen.getByText("Schedule input needed")).toBeInTheDocument();
-    expect(screen.getByText(/No timeline bar has been invented/i)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Deliver accelerator cohorts, Planned/i })).toBeNull();
+    expect(
+      screen.getByText(/No timeline bar has been invented/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: /Deliver accelerator cohorts, Planned/i,
+      }),
+    ).toBeNull();
+    expect(screen.getByText("Schedule not started")).toBeInTheDocument();
+  });
+
+  it("shows date provenance and keeps unsupported dates off the Gantt", () => {
+    render(
+      <GanttPlan
+        project={{
+          _id: "project-evidence",
+          startDate: "2025-04-01",
+          dueDate: "2026-03-31",
+          workstreams: [],
+          planItems: [
+            {
+              id: "contract-date",
+              name: "Project completion",
+              kind: "Milestone",
+              workstream: "Governance",
+              startDate: "2026-03-31",
+              endDate: "2026-03-31",
+              dateBasis: "EXACT",
+              status: "Planned",
+              progress: 0,
+              dependencyIds: [],
+              sourceRefs: [{ excerpt: "Completion date: 31 March 2026" }],
+            },
+            {
+              id: "derived-span",
+              name: "Mentoring delivery",
+              kind: "Recurring process",
+              workstream: "Delivery",
+              startDate: "2025-04-01",
+              endDate: "2026-03-31",
+              dateBasis: "PROJECT_PERIOD_DERIVED",
+              status: "Planned",
+              progress: 0,
+              dependencyIds: [],
+              sourceRefs: [{ excerpt: "Provide mentoring support." }],
+            },
+            {
+              id: "unsupported-span",
+              name: "Unsupported workshop dates",
+              kind: "Activity",
+              workstream: "Delivery",
+              startDate: "2025-07-01",
+              endDate: "2025-09-30",
+              dateBasis: "EXACT",
+              status: "Planned",
+              progress: 0,
+              dependencyIds: [],
+              sourceRefs: [{ excerpt: "Deliver workshops." }],
+            },
+          ],
+        }}
+        users={[]}
+        canEdit={false}
+        canReport={false}
+        busy={false}
+        today="2025-08-01"
+        onSave={() => {}}
+      />,
+    );
+
+    const summary = screen.getByLabelText("Planning evidence");
+    expect(
+      within(summary).getAllByText("1", { selector: "strong" }),
+    ).toHaveLength(3);
+    expect(within(summary).getByText("Contract-dated")).toBeInTheDocument();
+    expect(within(summary).getByText("Derived spans")).toBeInTheDocument();
+    expect(screen.getByText("Derived from project period")).toBeInTheDocument();
+    expect(screen.getByText("Date evidence missing")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: /Unsupported workshop dates, Planned/i,
+      }),
+    ).toBeNull();
   });
 
   it("renders targets, contractual controls and source accounting separately", () => {
@@ -408,9 +527,15 @@ describe("shared product UI", () => {
       </>,
     );
 
-    expect(screen.getByText("Source package accounted for")).toBeInTheDocument();
-    expect(screen.getByText("Enterprises receiving support")).toBeInTheDocument();
-    expect(screen.getByText("Performance below contractual profile")).toBeInTheDocument();
+    expect(
+      screen.getByText("Source package accounted for"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Enterprises receiving support"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Performance below contractual profile"),
+    ).toBeInTheDocument();
     expect(screen.getAllByText("CONTRACTUAL").length).toBeGreaterThan(0);
   });
   it("renders the event detail route without unresolved component references", () => {

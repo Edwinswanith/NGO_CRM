@@ -157,12 +157,13 @@ describe("contract intelligence API", { concurrency: false }, () => {
       .expect(200);
     assert.equal(deleted.body.data.archived, true);
 
-    const [archivedImport, archivedAsset, archivedProposal] =
-      await Promise.all([
+    const [archivedImport, archivedAsset, archivedProposal] = await Promise.all(
+      [
         db.collection("contractImports").findOne({ _id: importId }),
         db.collection("assets").findOne({ _id: assetId }),
         db.collection("extractionProposals").findOne({ importId }),
-      ]);
+      ],
+    );
     assert.equal(archivedImport.deletedBy, "usr-maya");
     assert.equal(archivedAsset.archived, true);
     assert.equal(archivedProposal.archived, true);
@@ -175,7 +176,10 @@ describe("contract intelligence API", { concurrency: false }, () => {
       .get("/api/contract-imports")
       .set(as("usr-maya"))
       .expect(200);
-    assert.equal(list.body.data.some((record) => record._id === importId), false);
+    assert.equal(
+      list.body.data.some((record) => record._id === importId),
+      false,
+    );
   });
 
   test("retains source files when deleting a package linked to an active contract", async () => {
@@ -183,6 +187,7 @@ describe("contract intelligence API", { concurrency: false }, () => {
     const assetId = `asset-active-package-${timestamp}`;
     const importId = `import-active-package-${timestamp}`;
     const contractId = `contract-active-package-${timestamp}`;
+    const projectId = `project-active-package-${timestamp}`;
     createdIds.add(assetId);
     createdIds.add(importId);
     createdIds.add(contractId);
@@ -214,6 +219,7 @@ describe("contract intelligence API", { concurrency: false }, () => {
     await db.collection("contracts").insertOne({
       _id: contractId,
       importId,
+      projectId,
       assetIds: [assetId],
       status: "ACTIVE",
       createdAt: new Date(),
@@ -325,7 +331,33 @@ describe("contract intelligence API", { concurrency: false }, () => {
           },
         },
         planItems: [],
-        obligations: [],
+        obligations: [
+          {
+            id: "grant-period",
+            title: "Grant Period",
+            type: "MILESTONE",
+            startDate: "2025-04-01",
+            endDate: "2026-03-31",
+            sourceRefs: [
+              {
+                sourceUnitId,
+                assetId,
+                locatorType: "paragraph",
+                paragraph: 12,
+                section: "Paragraph 12",
+                excerpt,
+              },
+            ],
+          },
+          {
+            id: "planned-end",
+            title: "Project Planned End Date",
+            type: "MILESTONE",
+            startDate: "2026-03-31",
+            endDate: "2026-03-31",
+            sourceRefs: [],
+          },
+        ],
         outputs: [],
         coverage: [],
         finance: null,
@@ -371,6 +403,10 @@ describe("contract intelligence API", { concurrency: false }, () => {
       sourceUnitId,
     );
     assert.equal(rechecked.body.meta.sourceIssueCount, 0);
+    assert.deepEqual(
+      rechecked.body.data.proposal.obligations.map((item) => item.title),
+      ["Grant Period"],
+    );
     assert.equal(
       rechecked.body.data.validationIssues.some(
         (issue) =>
@@ -494,7 +530,8 @@ describe("contract intelligence API", { concurrency: false }, () => {
         path: "sourceUnit.warning",
         code: "AMBIGUOUS_SOURCE_WORDING",
         decision: "ACKNOWLEDGE",
-        reason: "Contract owner reviewed the source wording and recorded the follow-up",
+        reason:
+          "Contract owner reviewed the source wording and recorded the follow-up",
       })
       .expect(200);
     assert.equal(acknowledged.body.data.version, 4);
@@ -541,7 +578,7 @@ describe("contract intelligence API", { concurrency: false }, () => {
             dateBasis: "PROPOSED_WINDOW",
             reviewStatus: "REVIEW_REQUIRED",
             ownerId: "usr-edwin",
-            dependencyIds: [],
+            dependencyIds: ["plan-bulk-precondition"],
             sourceRefs: [],
           },
           {
@@ -580,11 +617,23 @@ describe("contract intelligence API", { concurrency: false }, () => {
 
     assert.equal(accepted.body.meta.acceptedCount, 3);
     assert.equal(accepted.body.meta.assignedCount, 2);
-    assert.equal(accepted.body.meta.confirmedCount, 2);
-    assert.equal(accepted.body.meta.unresolvedCount, 1);
+    assert.equal(accepted.body.meta.confirmedCount, 3);
+    assert.equal(accepted.body.meta.unresolvedCount, 0);
     assert.equal(accepted.body.data.proposal.planItems[0].ownerId, "usr-maya");
+    assert.equal(
+      accepted.body.data.proposal.planItems[0].dateBasis,
+      "USER_CONFIRMED",
+    );
     assert.equal(accepted.body.data.proposal.planItems[1].ownerId, "usr-edwin");
     assert.equal(accepted.body.data.proposal.planItems[2].ownerId, "usr-maya");
+    assert.equal(
+      accepted.body.data.proposal.planItems[2].dateBasis,
+      "UNSCHEDULED",
+    );
+    assert.equal(
+      accepted.body.data.proposal.planItems[2].reviewStatus,
+      "CONFIRMED",
+    );
 
     const excluded = await request(app)
       .patch(`/api/contract-imports/${importId}/proposal`)
@@ -613,6 +662,100 @@ describe("contract intelligence API", { concurrency: false }, () => {
     );
     assert.equal(excluded.body.data.proposal.planItems[2].startDate, null);
     assert.equal(excluded.body.data.proposal.planItems[2].endDate, null);
+    assert.deepEqual(
+      excluded.body.data.proposal.planItems[1].dependencyIds,
+      [],
+    );
+    assert.equal(
+      excluded.body.data.validationIssues.some(
+        (issue) => issue.code === "UNKNOWN_PLAN_DEPENDENCY",
+      ),
+      false,
+    );
+  });
+
+  test("records one owner decision across matching finance discrepancies", async () => {
+    const importId = `import-value-conflict-${Date.now()}`;
+    const conflictNote =
+      "Quarterly amounts total GBP 124,848 while the annual table states GBP 124,849";
+    createdIds.add(importId);
+    await db.collection("contractImports").insertOne({
+      _id: importId,
+      name: "Finance discrepancy",
+      state: "PM_REVIEW",
+      version: 2,
+      ownerId: "usr-maya",
+      createdBy: "usr-maya",
+      approvals: {},
+      proposal: {
+        project: {},
+        obligations: [],
+        outputs: [],
+        planItems: [],
+        coverage: [],
+        finance: null,
+        targetProfile: [
+          {
+            id: "target-annual",
+            metric: "Annual Grant Award",
+            metricType: "FINANCE",
+            total: 124849,
+            status: "SOURCE_CONFLICT",
+            reviewNote: conflictNote,
+            sourceRefs: [],
+          },
+          {
+            id: "target-quarterly",
+            metric: "Available Grant",
+            metricType: "FINANCE",
+            total: 124848,
+            status: "SOURCE_CONFLICT",
+            reviewNote: conflictNote,
+            sourceRefs: [],
+          },
+        ],
+      },
+      validationIssues: [
+        {
+          code: "SOURCE_VALUE_CONFLICT",
+          severity: "BLOCKER",
+          path: "targetProfile.0",
+          message: conflictNote,
+        },
+        {
+          code: "SOURCE_VALUE_CONFLICT",
+          severity: "BLOCKER",
+          path: "targetProfile.1",
+          message: conflictNote,
+        },
+      ],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const resolved = await request(app)
+      .post(`/api/contract-imports/${importId}/actions/resolve-validation`)
+      .set(as("usr-maya"))
+      .send({
+        expectedVersion: 2,
+        path: "targetProfile.0",
+        decision: "ACCEPT_DISCREPANCY",
+        reason:
+          "Keep both cited values and carry the one pound difference into finance review",
+      })
+      .expect(200);
+
+    assert.equal(resolved.body.meta.remainingBlockerCount, 0);
+    assert.deepEqual(
+      resolved.body.data.proposal.targetProfile.map((target) => target.status),
+      ["HUMAN_CONFIRMED", "HUMAN_CONFIRMED"],
+    );
+    assert.deepEqual(
+      resolved.body.data.proposal.targetProfile.map(
+        (target) => target.resolutionDecision,
+      ),
+      ["ACCEPT_DISCREPANCY", "ACCEPT_DISCREPANCY"],
+    );
   });
 
   test("extracts, reviews and atomically materializes a contract", async () => {
@@ -730,7 +873,7 @@ describe("contract intelligence API", { concurrency: false }, () => {
             },
           ],
         },
-    })
+      })
       .expect(200);
     assert.equal(started.body.data.state, "PM_REVIEW");
     assert.equal(
@@ -878,6 +1021,8 @@ describe("contract intelligence API", { concurrency: false }, () => {
       _id: ownerApproval.body.data.projectId,
     });
     assert.equal(project.name, "Founder Growth Programme");
+    assert.equal(project.health, "Watch");
+    assert.equal(project.planHealth, "Watch");
     const commitment = await db.collection("eventCommitments").findOne({
       projectId: project._id,
     });

@@ -1213,7 +1213,11 @@ export async function runGeminiPlanReview({
 }) {
   if (!apiKey && !invoke) throw new Error("GEMINI_API_KEY is not configured");
   const ai = invoke ? null : new GoogleGenAI({ apiKey });
-  const unitById = new Map(sourceUnits.map((unit) => [unit._id, unit]));
+  const reviewSourceUnits = selectPlanReviewSourceUnits(
+    canonicalSpec,
+    sourceUnits,
+  );
+  const unitById = new Map(reviewSourceUnits.map((unit) => [unit._id, unit]));
   const prompt = `You are the independent assurance reviewer for a source-grounded contract-to-project pipeline.
 Review the canonical contract project specification against only the supplied source units.
 
@@ -1229,7 +1233,7 @@ Canonical specification:
 ${JSON.stringify(canonicalSpec)}
 
 Available source units:
-${sourceUnitsAsPrompt(sourceUnits)}`;
+${sourceUnitsAsPrompt(reviewSourceUnits)}`;
   const startedAt = new Date();
   const { response, parsed } = await invokeStructuredResponse({
     invoke,
@@ -1238,7 +1242,7 @@ ${sourceUnitsAsPrompt(sourceUnits)}`;
       modelId,
       prompt,
       schema: planReviewSchema,
-      sourceUnits,
+      sourceUnits: reviewSourceUnits,
     },
     ai,
     request: {
@@ -1254,7 +1258,7 @@ ${sourceUnitsAsPrompt(sourceUnits)}`;
     },
   });
   const completedAt = new Date();
-  const enriched = enrichSourceRefs(parsed, unitById, sourceUnits);
+  const enriched = enrichSourceRefs(parsed, unitById, reviewSourceUnits);
   const findings = (enriched.findings || [])
     .map((finding) => ({
       ...finding,
@@ -1266,7 +1270,11 @@ ${sourceUnitsAsPrompt(sourceUnits)}`;
     .filter((finding) => finding.sourceRefs.length > 0);
   const review = {
     verdict: findings.length ? "NEEDS_HUMAN_REVIEW" : "PASS",
-    summary: enriched.summary || (findings.length ? "Review required." : "No source-backed review findings."),
+    summary:
+      enriched.summary ||
+      (findings.length
+        ? "Review required."
+        : "No source-backed review findings."),
     findings,
   };
   return {
@@ -1276,10 +1284,77 @@ ${sourceUnitsAsPrompt(sourceUnits)}`;
       specialist: "independent-plan-review",
       modelId,
       promptVersion: CONTRACT_SPECIALIST_PROMPT_VERSION,
-      sourceUnits,
+      sourceUnits: reviewSourceUnits,
       usage: response.usageMetadata || response.usage || null,
       startedAt,
       completedAt,
     }),
   };
+}
+
+function collectSourceUnitIds(value, ids, visited) {
+  if (!value || typeof value !== "object" || visited.has(value)) return;
+  visited.add(value);
+  if (typeof value.sourceUnitId === "string" && value.sourceUnitId)
+    ids.add(value.sourceUnitId);
+  if (Array.isArray(value)) {
+    for (const item of value) collectSourceUnitIds(item, ids, visited);
+    return;
+  }
+  for (const item of Object.values(value))
+    collectSourceUnitIds(item, ids, visited);
+}
+
+export function selectPlanReviewSourceUnits(
+  canonicalSpec,
+  sourceUnits = [],
+  options = {},
+) {
+  const maxUnits = Math.max(
+    1,
+    Number(
+      options.maxUnits ?? process.env.GEMINI_REVIEW_MAX_SOURCE_UNITS ?? 240,
+    ) || 240,
+  );
+  const neighborRadius = Math.max(0, Number(options.neighborRadius ?? 1) || 0);
+  const citedIds = new Set();
+  collectSourceUnitIds(canonicalSpec, citedIds, new WeakSet());
+  if (!citedIds.size) return sourceUnits.slice(0, maxUnits);
+
+  const byAsset = new Map();
+  for (const unit of sourceUnits) {
+    const rows = byAsset.get(unit.assetId) || [];
+    rows.push(unit);
+    byAsset.set(unit.assetId, rows);
+  }
+  for (const rows of byAsset.values())
+    rows.sort(
+      (left, right) => Number(left.sequence || 0) - Number(right.sequence || 0),
+    );
+
+  const selectedIds = new Set(
+    sourceUnits
+      .filter((unit) => citedIds.has(unit._id))
+      .map((unit) => unit._id),
+  );
+  const neighborIds = [];
+  for (const rows of byAsset.values()) {
+    for (const [index, unit] of rows.entries()) {
+      if (!citedIds.has(unit._id)) continue;
+      for (let offset = 1; offset <= neighborRadius; offset += 1) {
+        for (const neighbor of [rows[index - offset], rows[index + offset]]) {
+          if (
+            neighbor &&
+            !selectedIds.has(neighbor._id) &&
+            !neighborIds.includes(neighbor._id)
+          )
+            neighborIds.push(neighbor._id);
+        }
+      }
+    }
+  }
+  const availableNeighborSlots = Math.max(0, maxUnits - selectedIds.size);
+  for (const id of neighborIds.slice(0, availableNeighborSlots))
+    selectedIds.add(id);
+  return sourceUnits.filter((unit) => selectedIds.has(unit._id));
 }

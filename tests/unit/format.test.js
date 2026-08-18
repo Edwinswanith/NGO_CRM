@@ -11,7 +11,7 @@ describe("format helpers", () => {
   it("formats UK-facing dates consistently", () =>
     expect(formatDate("2026-08-14")).toBe("14 Aug 2026"));
   it("calculates days from the prototype baseline", () =>
-    expect(daysUntil("2026-08-14")).toBe(11));
+    expect(daysUntil("2026-08-14", new Date("2026-08-03T00:00:00Z"))).toBe(11));
   it("creates accessible initials", () =>
     expect(initials("Maya Patel")).toBe("MP"));
   it("uses singular and plural labels", () => {

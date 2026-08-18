@@ -9,6 +9,7 @@ import {
   approveImportStage,
   buildContractProposal,
   confirmDatedPlanItems,
+  detachExcludedPlanDependencies,
   getApprovalBlockers,
   relevantValidationIssues,
 } from "./contract-intelligence.mjs";
@@ -24,9 +25,10 @@ import {
 import {
   buildHumanQuestions,
   mergePlanningUpgrade,
+  normalizeProjectBoundaryMilestones,
   repairProposalSourceRefs,
   runContractAgentPipeline,
-  validateOperationalPlan,
+  validateProposalConsistency,
   verifySourceBackedProposal,
 } from "./contract-agent-pipeline.mjs";
 import { routeSourceUnits } from "./contract-source-manifest.mjs";
@@ -41,6 +43,7 @@ const sourceValidationIssueCodes = new Set([
   "UNKNOWN_SOURCE_UNIT",
   "SOURCE_EXCERPT_MISMATCH",
   "SOURCE_EXCERPT_HASH_MISMATCH",
+  "SOURCE_VALUE_CONFLICT",
 ]);
 
 const createSchema = z.object({
@@ -62,6 +65,7 @@ const validationResolutionSchema = z
     decision: z.enum([
       "USE_SOURCE",
       "HUMAN_PROVIDED",
+      "ACCEPT_DISCREPANCY",
       "EXCLUDE",
       "ACKNOWLEDGE",
     ]),
@@ -263,7 +267,9 @@ function enabled() {
 }
 
 function errorStatus(error) {
-  if (/not permitted|only a|different person|contract owner/i.test(error.message))
+  if (
+    /not permitted|only a|different person|contract owner/i.test(error.message)
+  )
     return 403;
   if (
     /changed|not awaiting|before materialisation|review blockers/i.test(
@@ -739,7 +745,12 @@ export function createContractRouter(db) {
           reviewedAt: new Date(),
           reviewedBy: actor._id,
         };
-        proposalPatch = { planItems };
+        proposalPatch = {
+          planItems:
+            resolution.decision === "EXCLUDED"
+              ? detachExcludedPlanDependencies(planItems, current.id).planItems
+              : planItems,
+        };
       }
       const updated = applyProposalCorrection(
         existing,
@@ -773,7 +784,7 @@ export function createContractRouter(db) {
           ...(existing.validationIssues || []).filter(
             (issue) => !String(issue.path || "").startsWith("planItems."),
           ),
-          ...validateOperationalPlan(updated.proposal),
+          ...validateProposalConsistency(updated.proposal),
         ];
         questions = buildHumanQuestions(
           updated.proposal,
@@ -1165,9 +1176,7 @@ export function createContractRouter(db) {
           .findOne({ _id: existing._id });
         return res.json({ data: { ...active, ...ids } });
       } catch (error) {
-        return res
-          .status(errorStatus(error))
-          .json({ error: error.message });
+        return res.status(errorStatus(error)).json({ error: error.message });
       }
     },
   );
@@ -1219,7 +1228,8 @@ export function createContractRouter(db) {
             });
           if (acknowledgedIssue.severity === "BLOCKER")
             return res.status(400).json({
-              error: "Blocking validation issues must be corrected, sourced or excluded",
+              error:
+                "Blocking validation issues must be corrected, sourced or excluded",
             });
           proposal = structuredClone(existing.proposal || {});
           proposal.reviewDecisions = [
@@ -1254,7 +1264,7 @@ export function createContractRouter(db) {
               ),
           ),
           ...sourceIssues,
-          ...validateOperationalPlan(proposal),
+          ...validateProposalConsistency(proposal),
         ];
         const updated = applyProposalCorrection(
           existing,
@@ -1263,17 +1273,19 @@ export function createContractRouter(db) {
           input.expectedVersion,
         );
         updated.validationIssues = validationIssues;
-        updated.humanQuestions = buildHumanQuestions(proposal, validationIssues);
+        updated.humanQuestions = buildHumanQuestions(
+          proposal,
+          validationIssues,
+        );
         const remainingBlockerCount = relevantValidationIssues(
           proposal,
           validationIssues,
         ).filter((issue) => issue.severity === "BLOCKER").length;
 
         await Promise.all([
-          db.collection("contractImports").replaceOne(
-            { _id: existing._id },
-            updated,
-          ),
+          db
+            .collection("contractImports")
+            .replaceOne({ _id: existing._id }, updated),
           db.collection("extractionProposals").updateOne(
             { importId: existing._id },
             {
@@ -1325,44 +1337,41 @@ export function createContractRouter(db) {
     },
   );
 
-  router.get(
-    "/contract-imports/:id/source-suggestions",
-    async (req, res) => {
-      const actor = await requireAction(
-        req,
-        res,
-        db,
-        "contract.reviewOperational",
-      );
-      if (!actor) return;
-      const input = sourceSuggestionQuerySchema.parse(req.query);
-      const existing = await db
-        .collection("contractImports")
-        .findOne({ _id: req.params.id, archived: { $ne: true } });
-      if (!existing)
-        return res.status(404).json({ error: "Contract import not found" });
-      const ownerId = existing.ownerId || existing.createdBy;
-      if (!ownerId || ownerId !== actor._id)
-        return res.status(403).json({
-          error: "Only the contract owner can resolve validation items",
-        });
-      try {
-        const sourceUnits = await db
-          .collection("contractSourceUnits")
-          .find({ importId: existing._id, archived: { $ne: true } })
-          .toArray();
-        return res.json({
-          data: suggestValidationSources(
-            existing.proposal,
-            input.path,
-            sourceUnits,
-          ),
-        });
-      } catch (error) {
-        return res.status(errorStatus(error)).json({ error: error.message });
-      }
-    },
-  );
+  router.get("/contract-imports/:id/source-suggestions", async (req, res) => {
+    const actor = await requireAction(
+      req,
+      res,
+      db,
+      "contract.reviewOperational",
+    );
+    if (!actor) return;
+    const input = sourceSuggestionQuerySchema.parse(req.query);
+    const existing = await db
+      .collection("contractImports")
+      .findOne({ _id: req.params.id, archived: { $ne: true } });
+    if (!existing)
+      return res.status(404).json({ error: "Contract import not found" });
+    const ownerId = existing.ownerId || existing.createdBy;
+    if (!ownerId || ownerId !== actor._id)
+      return res.status(403).json({
+        error: "Only the contract owner can resolve validation items",
+      });
+    try {
+      const sourceUnits = await db
+        .collection("contractSourceUnits")
+        .find({ importId: existing._id, archived: { $ne: true } })
+        .toArray();
+      return res.json({
+        data: suggestValidationSources(
+          existing.proposal,
+          input.path,
+          sourceUnits,
+        ),
+      });
+    } catch (error) {
+      return res.status(errorStatus(error)).json({ error: error.message });
+    }
+  });
 
   router.post(
     "/contract-imports/:id/actions/recheck-sources",
@@ -1403,9 +1412,8 @@ export function createContractRouter(db) {
           error: "No parsed source units are available for this import",
         });
 
-      const proposal = repairProposalSourceRefs(
-        existing.proposal,
-        sourceUnits,
+      const proposal = normalizeProjectBoundaryMilestones(
+        repairProposalSourceRefs(existing.proposal, sourceUnits),
       );
       const sourceIssues = verifySourceBackedProposal(proposal, sourceUnits);
       const validationIssues = [
@@ -1415,7 +1423,7 @@ export function createContractRouter(db) {
             !String(issue.path || "").startsWith("planItems."),
         ),
         ...sourceIssues,
-        ...validateOperationalPlan(proposal),
+        ...validateProposalConsistency(proposal),
       ];
       const updated = applyProposalCorrection(
         existing,
@@ -1559,7 +1567,7 @@ export function createContractRouter(db) {
           ...(existing.validationIssues || []).filter(
             (issue) => !String(issue.path || "").startsWith("planItems."),
           ),
-          ...validateOperationalPlan(proposal),
+          ...validateProposalConsistency(proposal),
         ];
         const updated = applyProposalCorrection(
           existing,
@@ -1666,7 +1674,7 @@ export function createContractRouter(db) {
         ...(existing.validationIssues || []).filter(
           (issue) => !String(issue.path || "").startsWith("planItems."),
         ),
-        ...validateOperationalPlan(updated.proposal),
+        ...validateProposalConsistency(updated.proposal),
       ];
       updated.humanQuestions = buildHumanQuestions(
         updated.proposal,
@@ -1761,7 +1769,7 @@ export function createContractRouter(db) {
         ...(existing.validationIssues || []).filter(
           (issue) => !String(issue.path || "").startsWith("planItems."),
         ),
-        ...validateOperationalPlan(updated.proposal),
+        ...validateProposalConsistency(updated.proposal),
       ];
       updated.humanQuestions = buildHumanQuestions(
         updated.proposal,

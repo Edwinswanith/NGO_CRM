@@ -19,12 +19,15 @@ export function ValidationResolutionDrawer({
   const [value, setValue] = useState(targetValue || "");
   const [reason, setReason] = useState("");
   const projectField = String(issue?.path || "").startsWith("project.");
+  const documentedDiscrepancy = issue?.code === "SOURCE_VALUE_CONFLICT";
 
   useEffect(() => {
     if (!open) return;
     setDecision(
       acknowledgementOnly
         ? "ACKNOWLEDGE"
+        : documentedDiscrepancy
+          ? "ACCEPT_DISCREPANCY"
         : suggestions.length
           ? "USE_SOURCE"
           : "HUMAN_PROVIDED",
@@ -32,7 +35,14 @@ export function ValidationResolutionDrawer({
     setSourceUnitId(suggestions[0]?.sourceUnitId || "");
     setValue(targetValue || "");
     setReason("");
-  }, [open, issue?.path, targetValue, suggestions, acknowledgementOnly]);
+  }, [
+    open,
+    issue?.path,
+    targetValue,
+    suggestions,
+    acknowledgementOnly,
+    documentedDiscrepancy,
+  ]);
 
   const save = () => {
     onSubmit({
@@ -92,6 +102,27 @@ export function ValidationResolutionDrawer({
         ) : (
           <fieldset className="validation-resolution__choices">
             <legend>Resolution</legend>
+          {documentedDiscrepancy && (
+            <label
+              className={`resolution-choice ${decision === "ACCEPT_DISCREPANCY" ? "resolution-choice--selected" : ""}`}
+            >
+              <input
+                type="radio"
+                name="validation-decision"
+                value="ACCEPT_DISCREPANCY"
+                checked={decision === "ACCEPT_DISCREPANCY"}
+                onChange={() => setDecision("ACCEPT_DISCREPANCY")}
+              />
+              <CheckCircle size={20} />
+              <span>
+                <strong>Accept the documented discrepancy</strong>
+                <small>
+                  Keep both cited values, record the owner decision once and
+                  carry the discrepancy into finance review.
+                </small>
+              </span>
+            </label>
+          )}
           <label
             className={`resolution-choice ${decision === "USE_SOURCE" ? "resolution-choice--selected" : ""}`}
           >
@@ -191,6 +222,7 @@ export function ValidationResolutionDrawer({
         <label className="field field--full">
           <span>Decision reason</span>
           <textarea
+            aria-label="Decision reason"
             value={reason}
             onChange={(event) => setReason(event.target.value)}
             rows={3}

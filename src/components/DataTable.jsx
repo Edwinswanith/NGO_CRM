@@ -1,6 +1,17 @@
 import { CaretRight, DotsThree } from "@phosphor-icons/react";
 import { EmptyState, LoadingState, ProgressBar, StatusBadge } from "./ui.jsx";
 
+export function dataTableRowKey(row, index) {
+  return (
+    row._id ||
+    row.id ||
+    [row.code, row.path, index]
+      .filter((value) => value !== undefined)
+      .join(":") ||
+    `row-${index}`
+  );
+}
+
 export function DataTable({
   columns,
   rows,
@@ -31,7 +42,7 @@ export function DataTable({
         <tbody>
           {rows.map((row, index) => (
             <tr
-              key={row._id || row.id || row.code || `row-${index}`}
+              key={dataTableRowKey(row, index)}
               onClick={() => onRowClick?.(row)}
               className={onRowClick ? "data-row--clickable" : ""}
             >

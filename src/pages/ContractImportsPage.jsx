@@ -43,6 +43,7 @@ import {
 import {
   hasExtractedFinanceTerms,
   planItemRequiresReview,
+  planReviewInitialValues,
   requiresContractSource,
   summarizeRequiredProjectFields,
 } from "../lib/contract-review.js";
@@ -54,6 +55,7 @@ const sourceValidationIssueCodes = new Set([
   "UNKNOWN_SOURCE_UNIT",
   "SOURCE_EXCERPT_MISMATCH",
   "SOURCE_EXCERPT_HASH_MISMATCH",
+  "SOURCE_VALUE_CONFLICT",
 ]);
 
 const projectFields = [
@@ -66,7 +68,14 @@ const projectFields = [
   ["managerId", "Project manager"],
   ["reportingToId", "Reporting to"],
 ];
-const requiredProjectFieldKeys = projectFields.map(([fieldKey]) => fieldKey);
+const requiredProjectFieldKeys = [
+  "name",
+  "type",
+  "startDate",
+  "endDate",
+  "description",
+  "managerId",
+];
 
 function validationTargetDetails(proposal, path) {
   const [section, key] = String(path || "").split(".");
@@ -424,19 +433,50 @@ export function ContractImportsPage({ currentUser, showToast }) {
   );
 }
 
-function ProposedField({ fieldKey, label, field, onSave, busy }) {
+function ProposedField({
+  fieldKey,
+  label,
+  field,
+  onSave,
+  busy,
+  required = true,
+  users = [],
+}) {
   const [value, setValue] = useState(field?.value ?? "");
   useEffect(() => setValue(field?.value ?? ""), [field?.value]);
   const dateField = ["startDate", "endDate"].includes(fieldKey);
+  const personField = ["leadId", "managerId", "reportingToId"].includes(
+    fieldKey,
+  );
+  const displayedStatus =
+    !required && (!field?.value || field?.status === "MISSING")
+      ? "OPTIONAL"
+      : field?.status || "MISSING";
   return (
     <article
-      className={`proposal-field proposal-field--${String(field?.status || "MISSING").toLowerCase()}`}
+      className={`proposal-field proposal-field--${String(displayedStatus).toLowerCase()}`}
     >
       <header>
         <label htmlFor={`proposal-${fieldKey}`}>{label}</label>
-        <StatusBadge>{field?.status || "MISSING"}</StatusBadge>
+        <StatusBadge>{displayedStatus}</StatusBadge>
       </header>
-      {fieldKey === "description" ? (
+      {personField ? (
+        <select
+          id={`proposal-${fieldKey}`}
+          value={value}
+          onChange={(event) => setValue(event.target.value)}
+        >
+          <option value="">{required ? "Select a person" : "Not assigned"}</option>
+          {value && !users.some((user) => user._id === value) && (
+            <option value={value}>{value}</option>
+          )}
+          {users.map((user) => (
+            <option key={user._id} value={user._id}>
+              {user.name}
+            </option>
+          ))}
+        </select>
+      ) : fieldKey === "description" ? (
         <textarea
           id={`proposal-${fieldKey}`}
           value={value}
@@ -584,6 +624,36 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
     }
   };
 
+  const assignCurrentUserAsManager = async () => {
+    setBusy("assign-project-manager");
+    try {
+      const current = record.proposal.project.managerId;
+      await api(`/contract-imports/${id}/proposal`, {
+        method: "PATCH",
+        body: {
+          expectedVersion: record.version,
+          patch: {
+            project: {
+              managerId: {
+                ...current,
+                value: currentUser._id,
+                status: "EXPLICIT",
+                resolution: null,
+                reviewNote: `${currentUser.name} accepted responsibility as project manager`,
+              },
+            },
+          },
+        },
+      });
+      showToast(`${currentUser.name} assigned as project manager`);
+      await load();
+    } catch (reason) {
+      showToast(reason.message, "danger");
+    } finally {
+      setBusy("");
+    }
+  };
+
   const linkSource = async (values) => {
     setBusy("source-link");
     try {
@@ -636,9 +706,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
           },
         },
       });
-      showToast(
-        "Coverage decision saved; owner approval is required again",
-      );
+      showToast("Coverage decision saved; owner approval is required again");
       await load();
     } catch (reason) {
       showToast(reason.message, "danger");
@@ -700,7 +768,9 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
           },
         },
       );
-      showToast("Contract approved; the project and delivery records are ready");
+      showToast(
+        "Contract approved; the project and delivery records are ready",
+      );
       if (response.data.projectId) {
         navigate(`/projects/${response.data.projectId}`);
         return;
@@ -773,6 +843,10 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
     setResolutionTarget({ issue, acknowledgementOnly, ...details });
     setResolutionSuggestions([]);
     if (acknowledgementOnly) {
+      setResolutionLoading(false);
+      return;
+    }
+    if (issue.code === "SOURCE_VALUE_CONFLICT") {
       setResolutionLoading(false);
       return;
     }
@@ -951,6 +1025,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
       return {
         missing: 0,
         conflicts: 0,
+        valueConflicts: 0,
         sources: 0,
         coverageBlockers: 0,
         unsourcedObligations: 0,
@@ -967,6 +1042,12 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
     );
     return {
       ...coreFieldSummary,
+      valueConflicts: (record.proposal.targetProfile || []).filter(
+        (target) =>
+          target.status === "SOURCE_CONFLICT" &&
+          target.resolutionStatus !== "HUMAN_PROVIDED" &&
+          target.reviewStatus !== "EXCLUDED",
+      ).length,
       coverageBlockers: !record.proposal.coverage?.length
         ? 1
         : record.proposal.coverage.filter(
@@ -1016,8 +1097,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
   const defaultPlanOwner =
     availableUsers.find((user) => user._id === defaultPlanOwnerId) ||
     currentUser;
-  const isOwner =
-    (record.ownerId || record.createdBy) === currentUser?._id;
+  const isOwner = (record.ownerId || record.createdBy) === currentUser?._id;
   const canOwnerApprove =
     ["PM_REVIEW", "IMPACT_REVIEW"].includes(record.state) &&
     isOwner &&
@@ -1034,6 +1114,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
   const operationalBlocked =
     reviewSummary.missing > 0 ||
     reviewSummary.conflicts > 0 ||
+    reviewSummary.valueConflicts > 0 ||
     reviewSummary.planReviewRequired > 0 ||
     reviewSummary.agentBlockers > 0;
   const impactBlocked =
@@ -1071,6 +1152,19 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                 }
               >
                 Approve and create project
+              </Button>
+            )}
+            {canOwnerApprove && ownerApprovalBlocked && (
+              <Button
+                variant="secondary"
+                icon={WarningCircle}
+                onClick={() =>
+                  document
+                    .getElementById("contract-resolution-centre")
+                    ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                }
+              >
+                Review blockers
               </Button>
             )}
             {record.state === "QUARANTINED" && canControl && (
@@ -1201,6 +1295,10 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                   <dd>{reviewSummary.conflicts}</dd>
                 </div>
                 <div>
+                  <dt>Contract value conflicts</dt>
+                  <dd>{reviewSummary.valueConflicts}</dd>
+                </div>
+                <div>
                   <dt>Source links</dt>
                   <dd>{reviewSummary.sources}</dd>
                 </div>
@@ -1268,8 +1366,9 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                     </p>
                     {!isOwner && (
                       <small>
-                        You have oversight access to this review. The accountable
-                        contract owner completes the approval and project setup.
+                        You have oversight access to this review. The
+                        accountable contract owner completes the approval and
+                        project setup.
                       </small>
                     )}
                   </div>
@@ -1339,98 +1438,116 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
               </div>
             )}
             {record.validationIssues?.length > 0 && (
-              <SectionCard
-                title="Resolution centre"
-                subtitle="Resolve unsupported information with stored evidence, an explicit owner decision or exclusion"
-                action={
-                  reviewSummary.sourceValidationIssues > 0 &&
-                  canOwnerApprove &&
-                  record.state === "PM_REVIEW" ? (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={Boolean(busy)}
-                      onClick={recheckSources}
-                    >
-                      {busy === "recheck-sources"
-                        ? "Rechecking sources…"
-                        : "Recheck citations"}
-                    </Button>
-                  ) : null
-                }
-              >
-                <DataTable
-                  rows={record.validationIssues}
-                  columns={[
-                    {
-                      key: "severity",
-                      label: "Severity",
-                      render: (value) => <StatusBadge>{value}</StatusBadge>,
-                    },
-                    { key: "code", label: "Check" },
-                    {
-                      key: "message",
-                      label: "Message",
-                      render: (value, row) =>
-                        value || row.field || row.title || row.assetId || "—",
-                    },
-                    {
-                      key: "sourceRefs",
-                      label: "Sources",
-                      render: (value) => `${value?.length || 0} linked`,
-                    },
-                    {
-                      key: "resolutionAction",
-                      label: "Action",
-                      render: (_value, issue) => {
-                        const match = /^planItems\.(\d+)$/.exec(
-                          String(issue.path || ""),
-                        );
-                        const index = match ? Number(match[1]) : -1;
-                        const row = proposal.planItems?.[index];
-                        if (sourceValidationIssueCodes.has(issue.code))
-                          return (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={!canEditProposal || Boolean(busy)}
-                              onClick={() => openValidationResolution(issue)}
-                            >
-                              Resolve
-                            </Button>
-                          );
-                        if (issue.severity !== "BLOCKER")
-                          return (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={!canEditProposal || Boolean(busy)}
-                              onClick={() => openValidationResolution(issue)}
-                            >
-                              Acknowledge
-                            </Button>
-                          );
-                        return row ? (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={!canEditProposal || Boolean(busy)}
-                            onClick={() => setPlanTarget({ row, index })}
-                          >
-                            Review plan
-                          </Button>
-                        ) : (
-                          "—"
-                        );
+              <div id="contract-resolution-centre">
+                <SectionCard
+                  title="Resolution centre"
+                  subtitle="Resolve unsupported information with stored evidence, an explicit owner decision or exclusion"
+                  action={
+                    reviewSummary.sourceValidationIssues > 0 &&
+                    canOwnerApprove &&
+                    record.state === "PM_REVIEW" ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={Boolean(busy)}
+                        onClick={recheckSources}
+                      >
+                        {busy === "recheck-sources"
+                          ? "Rechecking sources…"
+                          : "Recheck citations"}
+                      </Button>
+                    ) : null
+                  }
+                >
+                  <DataTable
+                    rows={record.validationIssues}
+                    columns={[
+                      {
+                        key: "severity",
+                        label: "Severity",
+                        render: (value) => <StatusBadge>{value}</StatusBadge>,
                       },
-                    },
-                  ]}
-                />
-              </SectionCard>
+                      { key: "code", label: "Check" },
+                      {
+                        key: "message",
+                        label: "Message",
+                        render: (value, row) =>
+                          value || row.field || row.title || row.assetId || "—",
+                      },
+                      {
+                        key: "sourceRefs",
+                        label: "Sources",
+                        render: (value) => `${value?.length || 0} linked`,
+                      },
+                      {
+                        key: "resolutionAction",
+                        label: "Action",
+                        render: (_value, issue) => {
+                          const match = /^planItems\.(\d+)$/.exec(
+                            String(issue.path || ""),
+                          );
+                          const index = match ? Number(match[1]) : -1;
+                          const row = proposal.planItems?.[index];
+                          if (sourceValidationIssueCodes.has(issue.code))
+                            return (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={!canEditProposal || Boolean(busy)}
+                                onClick={() => openValidationResolution(issue)}
+                              >
+                                Resolve
+                              </Button>
+                            );
+                          if (issue.severity !== "BLOCKER")
+                            return (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={!canEditProposal || Boolean(busy)}
+                                onClick={() => openValidationResolution(issue)}
+                              >
+                                Acknowledge
+                              </Button>
+                            );
+                          return row ? (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={!canEditProposal || Boolean(busy)}
+                              onClick={() => setPlanTarget({ row, index })}
+                            >
+                              Review plan
+                            </Button>
+                          ) : (
+                            "—"
+                          );
+                        },
+                      },
+                    ]}
+                  />
+                </SectionCard>
+              </div>
             )}
             <SectionCard
               title="Core project fields"
-              subtitle="Correct values against the cited source before approval"
+              subtitle="Confirm required setup fields and optionally map contractual lead or reporting roles"
+              action={
+                canOwnerApprove &&
+                (!proposal.project?.managerId?.value ||
+                  proposal.project?.managerId?.status === "MISSING") ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={Boolean(busy)}
+                    onClick={assignCurrentUserAsManager}
+                  >
+                    {busy === "assign-project-manager"
+                      ? "Assigning…"
+                      : "Assign me as project manager"}
+                  </Button>
+                ) : null
+              }
               collapsible
               defaultCollapsed={
                 record.state === "IMPACT_REVIEW" &&
@@ -1447,6 +1564,8 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                     field={proposal.project?.[fieldKey]}
                     onSave={correct}
                     busy={Boolean(busy)}
+                    required={requiredProjectFieldKeys.includes(fieldKey)}
+                    users={availableUsers}
                   />
                 ))}
               </div>
@@ -1525,7 +1644,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                       size="sm"
                       disabled={Boolean(busy)}
                       onClick={acceptAllPlans}
-                      title="Assign the contract owner to unassigned rows and accept every eligible plan without changing extracted dates"
+                      title="Assign the contract owner, keep supported dates and accept undated work as explicitly unscheduled"
                     >
                       {busy === "accept-all-plans"
                         ? "Accepting plans…"
@@ -1561,9 +1680,10 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                     does not state or deterministically anchor a date, the
                     activity stays undated until a person sets it. The contract
                     owner is assigned initially and can optionally reassign an
-                    individual activity. Accepting all never invents dates or
-                    bypasses date validation. Compliance clauses remain in the
-                    control ledger instead of becoming schedule bars.
+                    individual activity. Accepting all never invents dates:
+                    undated activities are accepted as explicitly UNSCHEDULED
+                    until a person later adds dates. Compliance clauses remain
+                    in the control ledger instead of becoming schedule bars.
                   </p>
                 </div>
               </div>
@@ -1634,8 +1754,7 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
                     render: (value, row) => {
                       const owner =
                         availableUsers.find(
-                          (user) =>
-                            user._id === (value || defaultPlanOwnerId),
+                          (user) => user._id === (value || defaultPlanOwnerId),
                         ) || defaultPlanOwner;
                       return (
                         <div className="primary-cell">
@@ -2016,24 +2135,10 @@ export function ContractImportDetailPage({ currentUser, showToast }) {
             full: true,
           },
         ]}
-        initialValues={{
-          name: planTarget?.row?.name || "",
-          workstream: planTarget?.row?.workstream || "Delivery",
-          ownerId:
-            planTarget?.row?.ownerId || defaultPlanOwnerId || "",
-          startDate:
-            String(planTarget?.row?.startDate || "").slice(0, 10) ||
-            String(proposal?.project?.startDate?.value || "").slice(0, 10),
-          endDate:
-            String(planTarget?.row?.endDate || "").slice(0, 10) ||
-            String(proposal?.project?.endDate?.value || "").slice(0, 10),
-          dependencyIds: planTarget?.row?.dependencyIds || [],
-          decision: "CONFIRMED",
-          reviewNote:
-            planTarget?.row?.reviewNote ||
-            planTarget?.row?.timingRationale ||
-            "Reviewed against the source-backed delivery model",
-        }}
+        initialValues={planReviewInitialValues(
+          planTarget?.row,
+          defaultPlanOwnerId,
+        )}
         onClose={() => setPlanTarget(null)}
         onSubmit={resolvePlanItem}
         busy={busy === "plan-item"}

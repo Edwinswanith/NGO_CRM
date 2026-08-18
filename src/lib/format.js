@@ -15,9 +15,10 @@ export function formatDateInput(value) {
   return Number.isNaN(date.getTime()) ? "" : date.toISOString().slice(0, 10);
 }
 
-export function daysUntil(value) {
+export function daysUntil(value, now = new Date()) {
   if (!value) return null;
-  const today = new Date("2026-08-03T00:00:00Z");
+  const today = new Date(now);
+  today.setUTCHours(0, 0, 0, 0);
   const target = new Date(value);
   return Math.ceil((target - today) / 86400000);
 }

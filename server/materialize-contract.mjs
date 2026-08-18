@@ -28,9 +28,138 @@ async function replaceMany(collection, records, session) {
   }
 }
 
+export function buildFinancialSummaryRecords({
+  proposal,
+  importId,
+  contractId,
+  projectId,
+  actorId,
+  now,
+}) {
+  const records = proposal.finance
+    ? [
+        {
+          _id: stableId("finance", importId, 0),
+          contractId,
+          projectId,
+          period: "Contract total",
+          contractValue: proposal.finance.contractValue,
+          budget:
+            proposal.finance.approvedBudget ??
+            proposal.finance.contractValue ??
+            null,
+          currency: proposal.finance.currency || "GBP",
+          matchFunding: proposal.finance.matchFunding,
+          actual: null,
+          forecast: null,
+          variance: null,
+          sourceRefs: proposal.finance.sourceRefs || [],
+          status: "Pending approval",
+          version: 1,
+          createdAt: now,
+          createdBy: actorId,
+        },
+      ]
+    : [];
+  const scheduledTargets = (proposal.targetProfile || []).filter(
+    (target) =>
+      target.metricType === "FINANCE" &&
+      target.reviewStatus !== "EXCLUDED" &&
+      target.resolutionStatus !== "EXCLUDED" &&
+      Array.isArray(target.periods) &&
+      target.periods.length > 1,
+  );
+  for (const target of scheduledTargets) {
+    for (const period of target.periods) {
+      const budget = Number(period.targetValue);
+      if (!period.label || !Number.isFinite(budget)) continue;
+      records.push({
+        _id: stableId("finance", importId, records.length),
+        contractId,
+        projectId,
+        period: period.label,
+        metric: target.metric,
+        contractValue: null,
+        budget,
+        currency: proposal.finance?.currency || "GBP",
+        matchFunding: null,
+        actual: null,
+        forecast: null,
+        variance: null,
+        sourceRefs: period.sourceRefs || target.sourceRefs || [],
+        status: "Contract target",
+        version: 1,
+        createdAt: now,
+        createdBy: actorId,
+      });
+    }
+  }
+  return records;
+}
+
+function normalizedLabel(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+export function buildContractControlRecords({
+  proposal,
+  importId,
+  contractId,
+  projectId,
+  actorId,
+  now,
+}) {
+  const excludedCoverage = (proposal.coverage || []).filter(
+    (row) => row.status === "EXCLUDED",
+  );
+  const excludedLabels = new Set(
+    excludedCoverage
+      .map((row) => normalizedLabel(row.clause || row.title))
+      .filter(Boolean),
+  );
+  const excludedSourceUnits = new Set(
+    excludedCoverage.flatMap((row) =>
+      (row.sourceRefs || []).map((ref) => ref.sourceUnitId).filter(Boolean),
+    ),
+  );
+
+  return (proposal.contractControls || [])
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => {
+      if (
+        item.reviewStatus === "EXCLUDED" ||
+        item.resolutionStatus === "EXCLUDED"
+      )
+        return false;
+      const label = normalizedLabel(item.title || item.clause);
+      if (label && excludedLabels.has(label)) return false;
+      return !(item.sourceRefs || []).some((ref) =>
+        excludedSourceUnits.has(ref.sourceUnitId),
+      );
+    })
+    .map(({ item, index }) => ({
+      ...item,
+      _id: stableId("control", importId, index),
+      contractId,
+      projectId,
+      status: "CONFIRMED",
+      confirmedAt: now,
+      confirmedBy: actorId,
+      version: 1,
+      createdAt: now,
+      createdBy: actorId,
+    }));
+}
+
 export async function materializeApprovedImport(db, importRecord, actor) {
   if (importRecord.state !== "APPROVED")
-    throw new Error("The current proposal must be approved before materialisation");
+    throw new Error(
+      "The current proposal must be approved before materialisation",
+    );
   const proposal = importRecord.proposal;
   if (!proposal) throw new Error("The approved extraction proposal is missing");
 
@@ -51,8 +180,8 @@ export async function materializeApprovedImport(db, importRecord, actor) {
     startDate: dateOrNull(fieldValue(proposal.project.startDate)),
     dueDate: dateOrNull(fieldValue(proposal.project.endDate)),
     status: "In progress",
-    health: "On track",
-    planHealth: "On track",
+    health: "Watch",
+    planHealth: "Watch",
     priority: "High",
     progress: 0,
     source: "contract-intelligence",
@@ -154,29 +283,29 @@ export async function materializeApprovedImport(db, importRecord, actor) {
         (!item.commitmentId || includedCommitmentIds.has(item.commitmentId)),
     )
     .map(({ item, index }) => {
-    const _id = stableId("event", importId, index);
-    eventIds.set(item.id, _id);
-    return {
-      ...item,
-      _id,
-      contractId,
-      projectId,
-      commitmentId: commitmentIds.get(item.commitmentId) || item.commitmentId,
-      obligationId: obligationIds.get(item.obligationId) || item.obligationId,
-      ownerId: item.ownerId || null,
-      ownerAssignmentBasis: item.ownerId ? "HUMAN_ASSIGNED" : "UNASSIGNED",
-      type: item.type || "Contract event",
-      startDate: dateOrNull(item.startDate),
-      endDate: dateOrNull(item.endDate || item.startDate),
-      capacity: Number(item.capacity) || 0,
-      evidenceRequirements:
-        item.evidenceRequirements ||
-        commitmentByProposalId.get(item.commitmentId)?.evidenceRequirements ||
-        [],
-      version: 1,
-      createdAt: now,
-      createdBy: actor._id,
-    };
+      const _id = stableId("event", importId, index);
+      eventIds.set(item.id, _id);
+      return {
+        ...item,
+        _id,
+        contractId,
+        projectId,
+        commitmentId: commitmentIds.get(item.commitmentId) || item.commitmentId,
+        obligationId: obligationIds.get(item.obligationId) || item.obligationId,
+        ownerId: item.ownerId || null,
+        ownerAssignmentBasis: item.ownerId ? "HUMAN_ASSIGNED" : "UNASSIGNED",
+        type: item.type || "Contract event",
+        startDate: dateOrNull(item.startDate),
+        endDate: dateOrNull(item.endDate || item.startDate),
+        capacity: Number(item.capacity) || 0,
+        evidenceRequirements:
+          item.evidenceRequirements ||
+          commitmentByProposalId.get(item.commitmentId)?.evidenceRequirements ||
+          [],
+        version: 1,
+        createdAt: now,
+        createdBy: actor._id,
+      };
     });
   const includedPlanItems = included(proposal.planItems)
     .filter(({ item }) => !excludedObligationIds.has(item.obligationId))
@@ -203,7 +332,10 @@ export async function materializeApprovedImport(db, importRecord, actor) {
     startDate: dateOrNull(item.startDate),
     endDate: dateOrNull(item.endDate),
     ownerId:
-      item.ownerId || importRecord.ownerId || importRecord.createdBy || actor._id,
+      item.ownerId ||
+      importRecord.ownerId ||
+      importRecord.createdBy ||
+      actor._id,
     ownerAssignmentBasis: item.ownerId
       ? "HUMAN_ASSIGNED"
       : "DEFAULT_CONTRACT_OWNER",
@@ -232,25 +364,14 @@ export async function materializeApprovedImport(db, importRecord, actor) {
     createdAt: now,
     createdBy: actor._id,
   }));
-  const targetProfile = included(proposal.targetProfile).map(({ item, index }) => ({
-    ...item,
-    _id: stableId("target", importId, index),
-    contractId,
-    projectId,
-    status: "CONFIRMED",
-    confirmedAt: now,
-    confirmedBy: actor._id,
-    version: 1,
-    createdAt: now,
-    createdBy: actor._id,
-  }));
-  const contractControls = included(proposal.contractControls).map(
+  const targetProfile = included(proposal.targetProfile).map(
     ({ item, index }) => ({
       ...item,
-      _id: stableId("control", importId, index),
+      _id: stableId("target", importId, index),
       contractId,
       projectId,
-      status: "CONFIRMED",
+      status:
+        item.status === "HUMAN_CONFIRMED" ? "HUMAN_CONFIRMED" : "CONFIRMED",
       confirmedAt: now,
       confirmedBy: actor._id,
       version: 1,
@@ -258,31 +379,22 @@ export async function materializeApprovedImport(db, importRecord, actor) {
       createdBy: actor._id,
     }),
   );
-  const finance = proposal.finance
-    ? [
-        {
-          _id: stableId("finance", importId, 0),
-          contractId,
-          projectId,
-          period: "Contract total",
-          contractValue: proposal.finance.contractValue,
-          budget:
-            proposal.finance.approvedBudget ??
-            proposal.finance.contractValue ??
-            null,
-          currency: proposal.finance.currency || "GBP",
-          matchFunding: proposal.finance.matchFunding,
-          actual: null,
-          forecast: null,
-          variance: null,
-          sourceRefs: proposal.finance.sourceRefs || [],
-          status: "Pending approval",
-          version: 1,
-          createdAt: now,
-          createdBy: actor._id,
-        },
-      ]
-    : [];
+  const contractControls = buildContractControlRecords({
+    proposal,
+    importId,
+    contractId,
+    projectId,
+    actorId: actor._id,
+    now,
+  });
+  const finance = buildFinancialSummaryRecords({
+    proposal,
+    importId,
+    contractId,
+    projectId,
+    actorId: actor._id,
+    now,
+  });
   const workbookDefinition = {
     _id: stableId("workbook", importId, 0),
     importId,
@@ -299,7 +411,7 @@ export async function materializeApprovedImport(db, importRecord, actor) {
       "finance",
       "performance",
     ].filter((value, index, values) => values.indexOf(value) === index),
-    adapter: "medilink-ukspf-v1",
+    adapter: "dynamic-v1",
     version: 1,
     createdAt: now,
     createdBy: actor._id,

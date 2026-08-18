@@ -765,6 +765,10 @@ button:disabled {
   background: var(--blue-soft);
   color: var(--blue);
 }
+.status--neutral {
+  background: var(--surface-soft);
+  color: var(--muted);
+}
 .progress-wrap {
   min-width: 105px;
   display: grid;
@@ -1260,6 +1264,32 @@ button:disabled {
   align-items: center;
   gap: 9px;
 }
+.gantt-evidence-summary {
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  border-bottom: 1px solid var(--line-soft);
+  background: #fbfcfe;
+}
+.gantt-evidence-summary > div {
+  display: grid;
+  gap: 2px;
+}
+.gantt-evidence-summary strong {
+  color: var(--ink);
+  font-size: 12px;
+}
+.gantt-evidence-summary span,
+.gantt-evidence-summary p {
+  color: var(--muted);
+  font-size: 8px;
+}
+.gantt-evidence-summary p {
+  max-width: 330px;
+  margin: 0 0 0 auto;
+  line-height: 1.45;
+}
 .gantt-scroll {
   width: 100%;
   overflow-x: auto;
@@ -1357,6 +1387,12 @@ button:disabled {
   color: var(--teal-dark);
   text-transform: lowercase;
 }
+.gantt-row__label .gantt-source-basis--derived {
+  color: var(--amber);
+}
+.gantt-row__label .gantt-source-basis--confirmed {
+  color: var(--purple);
+}
 .gantt-row__timeline {
   position: relative;
   margin-right: 18px;
@@ -1419,6 +1455,19 @@ button:disabled {
 .gantt-bar--purple {
   color: var(--purple);
   background: var(--purple-soft);
+}
+.gantt-bar--evidence-derived {
+  border-style: dashed;
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent,
+    transparent 6px,
+    rgba(255, 255, 255, 0.55) 6px,
+    rgba(255, 255, 255, 0.55) 10px
+  );
+}
+.gantt-bar--evidence-confirmed {
+  box-shadow: inset 0 0 0 1px rgba(91, 65, 180, 0.16);
 }
 .gantt-bar--milestone {
   width: auto;
@@ -2056,6 +2105,7 @@ button:disabled {
   font-weight: 600;
 }
 .proposal-field input,
+.proposal-field select,
 .proposal-field textarea {
   width: 100%;
   min-height: 38px;
@@ -4164,6 +4214,15 @@ button:disabled {
   }
   .gantt-card__actions {
     gap: 4px;
+  }
+  .gantt-evidence-summary {
+    flex-wrap: wrap;
+    gap: 12px 20px;
+  }
+  .gantt-evidence-summary p {
+    width: 100%;
+    max-width: none;
+    margin-left: 0;
   }
   .gantt-summary {
     display: grid;

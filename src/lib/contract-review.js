@@ -13,10 +13,15 @@ export function planItemRequiresReview(item) {
     item.resolutionStatus === "EXCLUDED"
   )
     return false;
-  return (
-    item.reviewStatus === "REVIEW_REQUIRED" ||
-    !item.startDate ||
+  if (
+    item.reviewStatus === "CONFIRMED" &&
+    item.dateBasis === "UNSCHEDULED" &&
+    !item.startDate &&
     !item.endDate
+  )
+    return false;
+  return (
+    item.reviewStatus === "REVIEW_REQUIRED" || !item.startDate || !item.endDate
   );
 }
 
@@ -31,7 +36,10 @@ export function requiresContractSource(item) {
   return !(item.origin === "HUMAN" && Boolean(item.humanConfirmedBy));
 }
 
-export function summarizeRequiredProjectFields(project = {}, requiredKeys = []) {
+export function summarizeRequiredProjectFields(
+  project = {},
+  requiredKeys = [],
+) {
   const fields = requiredKeys.map((key) => project[key]).filter(Boolean);
   return {
     missing: fields.filter((field) => field.status === "MISSING").length,
@@ -40,5 +48,21 @@ export function summarizeRequiredProjectFields(project = {}, requiredKeys = []) 
       (total, field) => total + (field.sourceRefs?.length || 0),
       0,
     ),
+  };
+}
+
+export function planReviewInitialValues(row = {}, defaultOwnerId = "") {
+  return {
+    name: row.name || "",
+    workstream: row.workstream || "Delivery",
+    ownerId: row.ownerId || defaultOwnerId || "",
+    startDate: String(row.startDate || "").slice(0, 10),
+    endDate: String(row.endDate || "").slice(0, 10),
+    dependencyIds: row.dependencyIds || [],
+    decision: row.reviewStatus === "EXCLUDED" ? "EXCLUDED" : "CONFIRMED",
+    reviewNote:
+      row.reviewNote ||
+      row.timingRationale ||
+      "Reviewed against the source-backed delivery model",
   };
 }

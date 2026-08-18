@@ -4,6 +4,10 @@ import {
   planItemRequiresReview,
   requiresContractSource,
 } from "../src/lib/contract-review.js";
+import {
+  matchesProjectPeriod,
+  sourceRefsSupportRange,
+} from "../src/lib/source-date-evidence.js";
 
 export { planItemRequiresReview };
 
@@ -40,9 +44,7 @@ const requiredOperationalFields = [
   "startDate",
   "endDate",
   "description",
-  "leadId",
   "managerId",
-  "reportingToId",
 ];
 
 export function relevantValidationIssues(proposal, validationIssues = []) {
@@ -266,14 +268,26 @@ function normalizeOperationalActivities(activities, project) {
     if (timingBasis === "PROPOSED_WINDOW") timingBasis = "HUMAN_REQUIRED";
     let startDate = activity.startDate || null;
     let endDate = activity.endDate || startDate;
-    if (timingBasis === "HUMAN_REQUIRED") {
-      startDate = null;
-      endDate = null;
-    }
     if (timingBasis === "EXACT_DATE" && !startDate && endDate)
       startDate = endDate;
     if (timingBasis === "EXACT_DATE" && startDate && !endDate)
       endDate = startDate;
+    if (
+      timingBasis === "EXACT_DATE" &&
+      !sourceRefsSupportRange(activity.sourceRefs || [], startDate, endDate)
+    ) {
+      if (matchesProjectPeriod(startDate, endDate, project)) {
+        timingBasis = "PROJECT_PERIOD_DERIVED";
+      } else {
+        timingBasis = "HUMAN_REQUIRED";
+        startDate = null;
+        endDate = null;
+      }
+    }
+    if (timingBasis === "HUMAN_REQUIRED") {
+      startDate = null;
+      endDate = null;
+    }
     const repetition = repeatedCommitment(activity);
     return {
       id: idFor("plan"),
@@ -299,7 +313,11 @@ function normalizeOperationalActivities(activities, project) {
       progress: 0,
       layer: "OPERATIONAL_DELIVERY",
       assertionType:
-        timingBasis === "EXACT_DATE" ? "EXPLICIT" : "PLANNING_ASSUMPTION",
+        timingBasis === "EXACT_DATE"
+          ? "EXPLICIT"
+          : timingBasis === "PROJECT_PERIOD_DERIVED"
+            ? "DERIVED"
+            : "PLANNING_ASSUMPTION",
       dependencyIds: [],
       dependencyBasis:
         activity.dependencyBasis ||
@@ -315,18 +333,24 @@ function normalizeOperationalActivities(activities, project) {
       dateBasis:
         timingBasis === "EXACT_DATE"
           ? "EXACT"
-          : timingBasis === "SOURCE_RELATIVE"
-            ? "SOURCE_RELATIVE"
-            : timingBasis === "PROPOSED_WINDOW"
-              ? "PROPOSED_WINDOW"
-              : "HUMAN_REQUIRED",
+          : timingBasis === "PROJECT_PERIOD_DERIVED"
+            ? "PROJECT_PERIOD_DERIVED"
+            : timingBasis === "SOURCE_RELATIVE"
+              ? "SOURCE_RELATIVE"
+              : timingBasis === "PROPOSED_WINDOW"
+                ? "PROPOSED_WINDOW"
+                : "HUMAN_REQUIRED",
       timingRationale: activity.timingRationale || "",
       planningConfidence: Number(activity.confidence || 0),
       deliverables: mergeUnique(activity.deliverables || []),
       kpis: mergeUnique(activity.kpis || []),
       evidenceRequirements: mergeUnique(activity.evidenceRequirements || []),
       sourceRefs: activity.sourceRefs || [],
-      reviewStatus: ["PROPOSED_WINDOW", "HUMAN_REQUIRED"].includes(timingBasis)
+      reviewStatus: [
+        "PROPOSED_WINDOW",
+        "HUMAN_REQUIRED",
+        "PROJECT_PERIOD_DERIVED",
+      ].includes(timingBasis)
         ? "REVIEW_REQUIRED"
         : timingBasis === "SOURCE_RELATIVE"
           ? "REVIEW_REQUIRED"
@@ -386,7 +410,8 @@ export function acceptAllPlanItems(
     const ownerId = item.ownerId || actor._id;
     if (!item.ownerId) assignedCount += 1;
     const requiresReview = planItemRequiresReview(item);
-    const canConfirm = requiresReview && item.startDate && item.endDate;
+    const hasDates = Boolean(item.startDate && item.endDate);
+    const canConfirm = requiresReview || item.reviewStatus === "CONFIRMED";
     if (canConfirm) confirmedCount += 1;
     if (requiresReview && !canConfirm) unresolvedCount += 1;
     return {
@@ -394,13 +419,19 @@ export function acceptAllPlanItems(
       ownerId,
       ...(canConfirm
         ? {
-            dateBasis:
-              item.dateBasis === "EXACT" ? "EXACT" : "USER_CONFIRMED",
+            dateBasis: hasDates
+              ? item.dateBasis === "EXACT"
+                ? "EXACT"
+                : "USER_CONFIRMED"
+              : "UNSCHEDULED",
             reviewStatus: "CONFIRMED",
           }
         : {}),
       reviewNote:
-        item.reviewNote || `Accepted in bulk by ${actor.name || actor._id}`,
+        item.reviewNote ||
+        (hasDates
+          ? `Accepted in bulk by ${actor.name || actor._id}`
+          : `Accepted as unscheduled work by ${actor.name || actor._id}`),
       reviewedAt,
       reviewedBy: actor._id,
     };
@@ -412,6 +443,24 @@ export function acceptAllPlanItems(
     confirmedCount,
     unresolvedCount,
   };
+}
+
+export function detachExcludedPlanDependencies(
+  planItems = [],
+  excludedPlanItemId,
+) {
+  let detachedDependencyCount = 0;
+  const next = planItems.map((item) => {
+    const dependencies = item.dependencyIds || [];
+    const dependencyIds = dependencies.filter(
+      (dependencyId) => dependencyId !== excludedPlanItemId,
+    );
+    detachedDependencyCount += dependencies.length - dependencyIds.length;
+    return dependencyIds.length === dependencies.length
+      ? item
+      : { ...item, dependencyIds };
+  });
+  return { planItems: next, detachedDependencyCount };
 }
 
 export function buildContractProposal(input = {}) {
@@ -606,6 +655,16 @@ export function getApprovalBlockers(proposal, stage, validationIssues = []) {
     .filter((issue) => issue.severity === "BLOCKER")
     .map((issue) => `Resolve extraction issue: ${issue.code}`);
   if (stage === "operational") {
+    for (const target of proposal.targetProfile || []) {
+      if (
+        target.status === "SOURCE_CONFLICT" &&
+        target.resolutionStatus !== "HUMAN_PROVIDED" &&
+        target.reviewStatus !== "EXCLUDED"
+      )
+        blockers.push(
+          `${target.metric || target.name || "Contract value"} has a source conflict requiring an owner decision`,
+        );
+    }
     for (const key of requiredOperationalFields) {
       const field = proposal.project?.[key];
       if (
@@ -644,10 +703,7 @@ export function getApprovalBlockers(proposal, stage, validationIssues = []) {
         );
     }
     for (const obligation of proposal.obligations || []) {
-      if (
-        requiresContractSource(obligation) &&
-        !obligation.sourceRefs?.length
-      )
+      if (requiresContractSource(obligation) && !obligation.sourceRefs?.length)
         blockers.push(`Link a source to obligation: ${obligation.title}`);
     }
     for (const output of proposal.outputs || []) {
@@ -674,7 +730,9 @@ export function approveImportAsOwner(importRecord, input) {
   if (!ownerId)
     throw new Error("The contract owner is not recorded for this import");
   if (input.actor?._id !== ownerId)
-    throw new Error("Only the contract owner can approve and create the project");
+    throw new Error(
+      "Only the contract owner can approve and create the project",
+    );
 
   const approvedAt = new Date();
   const ownerApproval = {

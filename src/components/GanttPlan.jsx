@@ -14,16 +14,20 @@ import { RecordForm } from "./RecordForm.jsx";
 import { Button, Drawer, EmptyState, StatusBadge } from "./ui.jsx";
 import { formatDate } from "../lib/format.js";
 import {
-  DEMO_TODAY,
   addDays,
   buildTimelineTicks,
   daysBetween,
+  getPlanEvidenceStats,
   getPlanStats,
   getTimelineWindow,
   hasPlanDates,
+  isDateWithinWindow,
   isoDate,
+  planDateEvidence,
   planItemTone,
   positionPlanItem,
+  runtimeToday,
+  scheduleHealthLabel,
 } from "../lib/gantt.js";
 
 const planViews = [
@@ -42,15 +46,15 @@ const kindIcons = {
   Milestone: Diamond,
 };
 
-function planItemInitialValues(item, project) {
+function planItemInitialValues(item, project, today) {
   return {
     name: item?.name || "",
     kind: item?.kind || "Deliverable",
     workstream:
       item?.workstream || project.workstreams?.[0]?.name || "Delivery",
     ownerId: item ? item.ownerId || "" : project.managerId,
-    startDate: isoDate(item?.startDate || DEMO_TODAY),
-    endDate: isoDate(item?.endDate || item?.startDate || DEMO_TODAY),
+    startDate: isoDate(item?.startDate || today),
+    endDate: isoDate(item?.endDate || item?.startDate || today),
     status: item?.status || "Planned",
     progress: item?.progress ?? 0,
     dependencyIds: item?.dependencyIds || [],
@@ -67,6 +71,7 @@ export function GanttPlan({
   onSave,
   onPreviewReschedule,
   onCreateReport,
+  today = runtimeToday(),
 }) {
   const [view, setView] = useState("timeline");
   const [zoom, setZoom] = useState("project");
@@ -76,9 +81,18 @@ export function GanttPlan({
   const [inspectingItem, setInspectingItem] = useState(null);
   const [formOpen, setFormOpen] = useState(false);
   const items = project.planItems || [];
-  const datedItems = items.filter(hasPlanDates);
-  const undatedItems = items.filter((item) => !hasPlanDates(item));
-  const baseWindow = getTimelineWindow(project);
+  const evidenceById = useMemo(
+    () =>
+      new Map(items.map((item) => [item.id, planDateEvidence(item, project)])),
+    [items, project],
+  );
+  const datedItems = items.filter(
+    (item) => hasPlanDates(item) && evidenceById.get(item.id)?.trustworthy,
+  );
+  const undatedItems = items.filter(
+    (item) => !hasPlanDates(item) || !evidenceById.get(item.id)?.trustworthy,
+  );
+  const baseWindow = getTimelineWindow(project, today);
   const datedStarts = datedItems
     .map((item) => isoDate(item.startDate))
     .filter(Boolean);
@@ -106,30 +120,31 @@ export function GanttPlan({
         };
   const ticks = buildTimelineTicks(window.start, window.end);
   const stats = getPlanStats(items);
+  const evidenceStats = getPlanEvidenceStats(items, project);
+  const scheduleHealth = scheduleHealthLabel(items, project.planBaseline);
   const itemById = Object.fromEntries(items.map((item) => [item.id, item]));
   const userById = Object.fromEntries(users.map((user) => [user._id, user]));
-  const todayPosition = positionPlanItem(
-    {
-      startDate: DEMO_TODAY,
-      endDate: DEMO_TODAY,
-      kind: "Milestone",
-    },
-    window.start,
-    window.end,
-  ).left;
+  const todayPosition = isDateWithinWindow(today, window.start, window.end)
+    ? positionPlanItem(
+        { startDate: today, endDate: today, kind: "Milestone" },
+        window.start,
+        window.end,
+      ).left
+    : null;
   const rows = useMemo(
     () =>
       items.filter((item) => {
         if (view === "activities" && item.kind === "Milestone") return false;
         if (view === "milestones" && item.kind !== "Milestone") return false;
         if (ownerFilter !== "all" && item.ownerId !== ownerFilter) return false;
-        if (!hasPlanDates(item)) return false;
+        if (!hasPlanDates(item) || !evidenceById.get(item.id)?.trustworthy)
+          return false;
         return !(
           daysBetween(item.endDate || item.startDate, window.start) > 0 ||
           daysBetween(window.end, item.startDate) > 0
         );
       }),
-    [items, ownerFilter, view, window.end, window.start],
+    [evidenceById, items, ownerFilter, view, window.end, window.start],
   );
   const baselineById = new Map(
     (project.planBaseline?.items || []).map((item) => [item._id, item]),
@@ -153,8 +168,7 @@ export function GanttPlan({
 
   const openForm = (item = null, kind = null) => {
     setEditingItem(
-      item ||
-        (kind ? { kind, startDate: DEMO_TODAY, endDate: DEMO_TODAY } : null),
+      item || (kind ? { kind, startDate: today, endDate: today } : null),
     );
     setFormOpen(true);
   };
@@ -293,7 +307,7 @@ export function GanttPlan({
             className="gantt-period-navigation__today"
             onClick={() => {
               setZoom("month");
-              setWindowAnchor(DEMO_TODAY);
+              setWindowAnchor(today);
             }}
           >
             Today
@@ -315,10 +329,8 @@ export function GanttPlan({
             <p>Drag-free review view · schedule changes require confirmation</p>
           </div>
           <div className="gantt-card__actions">
-            <StatusBadge tone={stats.attention ? "warning" : "positive"}>
-              {stats.attention
-                ? `${stats.attention} schedule item${stats.attention === 1 ? "" : "s"} need attention`
-                : "Schedule healthy"}
+            <StatusBadge tone={scheduleHealth.tone}>
+              {scheduleHealth.label}
             </StatusBadge>
             <button
               className="link-button"
@@ -335,6 +347,29 @@ export function GanttPlan({
             </button>
           </div>
         </header>
+
+        <div className="gantt-evidence-summary" aria-label="Planning evidence">
+          <div>
+            <strong>{evidenceStats.contractual}</strong>
+            <span>Contract-dated</span>
+          </div>
+          <div>
+            <strong>{evidenceStats.derived}</strong>
+            <span>Derived spans</span>
+          </div>
+          <div>
+            <strong>{evidenceStats.confirmed}</strong>
+            <span>Human-confirmed</span>
+          </div>
+          <div>
+            <strong>{evidenceStats.unscheduled}</strong>
+            <span>Need dates</span>
+          </div>
+          <p>
+            Bars show their evidence class. Derived spans are planning aids, not
+            contract-stated activity dates.
+          </p>
+        </div>
 
         {rows.length ? (
           <div
@@ -360,7 +395,7 @@ export function GanttPlan({
                     {tick.label}
                   </span>
                 ))}
-                {todayPosition >= 0 && todayPosition <= 100 && (
+                {todayPosition !== null && (
                   <span
                     className="gantt-today-label"
                     style={{ left: `${todayPosition}%` }}
@@ -380,12 +415,13 @@ export function GanttPlan({
                   .map((dependencyId) => itemById[dependencyId]?.name)
                   .filter(Boolean);
                 const assignedOwner = userById[item.ownerId]?.name || null;
+                const dateEvidence = evidenceById.get(item.id);
                 const isCritical =
                   project.criticalPathStatus === "CALCULATED" &&
                   project.criticalPathIds?.includes(item.id);
                 return (
                   <div
-                    className={`gantt-row ${isCritical ? "gantt-row--critical" : ""}`}
+                    className={`gantt-row gantt-row--${dateEvidence.tone} ${isCritical ? "gantt-row--critical" : ""}`}
                     key={item.id}
                   >
                     <div className="gantt-row__label">
@@ -410,6 +446,11 @@ export function GanttPlan({
                             : ""}
                           {isCritical ? " · Critical path" : ""}
                         </small>
+                        <small
+                          className={`gantt-source-basis gantt-source-basis--${dateEvidence.tone}`}
+                        >
+                          {dateEvidence.label}
+                        </small>
                         {dependencyNames.length > 0 && (
                           <small className="gantt-dependency-label">
                             <GitBranch size={12} /> Depends on{" "}
@@ -433,7 +474,7 @@ export function GanttPlan({
                           aria-hidden="true"
                         />
                       ))}
-                      {todayPosition >= 0 && todayPosition <= 100 && (
+                      {todayPosition !== null && (
                         <span
                           className="gantt-today-line"
                           style={{ left: `${todayPosition}%` }}
@@ -442,7 +483,7 @@ export function GanttPlan({
                       )}
                       <button
                         type="button"
-                        className={`gantt-bar gantt-bar--${planItemTone(item)}${position.milestone ? " gantt-bar--milestone" : ""}${position.clippedStart ? " gantt-bar--clipped-start" : ""}`}
+                        className={`gantt-bar gantt-bar--${planItemTone(item)} gantt-bar--evidence-${dateEvidence.tone}${position.milestone ? " gantt-bar--milestone" : ""}${position.clippedStart ? " gantt-bar--clipped-start" : ""}`}
                         style={{
                           left: `${position.left}%`,
                           ...(position.milestone
@@ -553,7 +594,7 @@ export function GanttPlan({
                   </small>
                 </span>
                 <StatusBadge tone="warning">
-                  {(item.dateBasis || "HUMAN_REQUIRED").replaceAll("_", " ")}
+                  {evidenceById.get(item.id)?.label || "Dates needed"}
                 </StatusBadge>
               </button>
             ))}
@@ -612,7 +653,11 @@ export function GanttPlan({
           </div>
           <div>
             <dt>Timing evidence</dt>
-            <dd>{inspectingItem?.dateBasis?.replaceAll("_", " ") || "—"}</dd>
+            <dd>
+              {inspectingItem
+                ? planDateEvidence(inspectingItem, project).label
+                : "—"}
+            </dd>
           </div>
           <div>
             <dt>Source links</dt>
@@ -759,7 +804,7 @@ export function GanttPlan({
             help: "Choose the item that must finish first, if any.",
           },
         ]}
-        initialValues={planItemInitialValues(editingItem, project)}
+        initialValues={planItemInitialValues(editingItem, project, today)}
         onClose={() => {
           setFormOpen(false);
           setEditingItem(null);

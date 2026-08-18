@@ -262,8 +262,12 @@ function dateOnly(value) {
 
 export function validateOperationalPlan(proposal) {
   const issues = [];
-  const rows = (proposal.planItems || []).filter(
-    (item) => item.reviewStatus !== "EXCLUDED",
+  const indexedRows = (proposal.planItems || [])
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.reviewStatus !== "EXCLUDED");
+  const rows = indexedRows.map(({ item }) => item);
+  const originalIndexById = new Map(
+    indexedRows.map(({ item, index }) => [item.id, index]),
   );
   const idSet = new Set(rows.map((item) => item.id));
   const projectStart = dateOnly(proposal.project?.startDate?.value);
@@ -275,7 +279,7 @@ export function validateOperationalPlan(proposal) {
       issues.push({
         code: "PLAN_DEPENDENCY_CYCLE",
         severity: "BLOCKER",
-        path: `planItems.${rows.indexOf(item)}`,
+        path: `planItems.${originalIndexById.get(item.id)}`,
         message: `${item.name} is part of a circular dependency`,
         sourceRefs: item.sourceRefs || [],
       });
@@ -293,7 +297,7 @@ export function validateOperationalPlan(proposal) {
     visitedIds.add(item.id);
   };
 
-  for (const [index, item] of rows.entries()) {
+  for (const { item, index } of indexedRows) {
     const start = dateOnly(item.startDate);
     const end = dateOnly(item.endDate || item.startDate);
     if (item.dateBasis === "EXACT" && (!start || !end))
@@ -352,6 +356,163 @@ export function validateOperationalPlan(proposal) {
       ]),
     ).values(),
   ];
+}
+
+export function validateProposalConsistency(proposal) {
+  const targetConflicts = (proposal.targetProfile || [])
+    .map((target, index) => ({ target, index }))
+    .filter(
+      ({ target }) =>
+        target.status === "SOURCE_CONFLICT" &&
+        target.resolutionStatus !== "HUMAN_PROVIDED" &&
+        target.reviewStatus !== "EXCLUDED",
+    )
+    .map(({ target, index }) => ({
+      code: "SOURCE_VALUE_CONFLICT",
+      severity: "BLOCKER",
+      path: `targetProfile.${index}`,
+      message:
+        target.reviewNote ||
+        `${target.metric || target.name || "Contract value"} contains conflicting source values`,
+      sourceRefs: target.sourceRefs || [],
+    }));
+  return [...targetConflicts, ...validateOperationalPlan(proposal)];
+}
+
+const boundaryPatterns = {
+  start: /\b(?:commencement|start|begin|grant period start)\b/i,
+  end: /\b(?:completion|end|close|grant period end)\b/i,
+};
+
+function boundaryDate(value) {
+  return dateOnly(value?.value ?? value);
+}
+
+function mergeBoundaryAliases(rows, date, pattern) {
+  const aliases = rows.filter(
+    (row) =>
+      dateOnly(row.startDate) === date && pattern.test(String(row.name || "")),
+  );
+  if (aliases.length < 2) return rows;
+  const keep = aliases[0];
+  const aliasIds = new Set(aliases.slice(1).map((row) => row.id));
+  return rows
+    .filter((row) => !aliasIds.has(row.id))
+    .map((row) =>
+      row.id === keep.id
+        ? {
+            ...row,
+            sourceRefs: mergeSourceRefs(
+              ...aliases.map((alias) => alias.sourceRefs || []),
+            ),
+          }
+        : row,
+    );
+}
+
+function mergeBoundaryObligations(rows, date, key, projectSourceRefs) {
+  const pattern = boundaryPatterns[key];
+  const aliases = (rows || [])
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => {
+      const name = String(row.name || row.title || "");
+      const milestone = [row.type, row.kind]
+        .filter(Boolean)
+        .some((value) => String(value).toUpperCase() === "MILESTONE");
+      const matchesName =
+        pattern.test(name) || (key === "end" && /\bgrant period\b/i.test(name));
+      return (
+        milestone &&
+        dateOnly(row.dueDate || row.endDate || row.startDate) === date &&
+        matchesName
+      );
+    });
+  if (!aliases.length) return rows;
+  const keep =
+    aliases.find(({ row }) => (row.sourceRefs || []).length > 0) || aliases[0];
+  const aliasIndexes = new Set(aliases.map(({ index }) => index));
+  const sourceRefs = mergeSourceRefs(
+    projectSourceRefs,
+    ...aliases.map(({ row }) => row.sourceRefs || []),
+  );
+  return rows
+    .map((row, index) => ({ row, index }))
+    .filter(({ index }) => !aliasIndexes.has(index) || index === keep.index)
+    .map(({ row, index }) =>
+      index === keep.index
+        ? {
+            ...row,
+            sourceRefs,
+          }
+        : row,
+    );
+}
+
+export function normalizeProjectBoundaryMilestones(proposal) {
+  const next = structuredClone(proposal || {});
+  const boundaries = [
+    {
+      key: "start",
+      date: boundaryDate(next.project?.startDate),
+      name: "Project commencement",
+      sourceRefs: next.project?.startDate?.sourceRefs || [],
+    },
+    {
+      key: "end",
+      date: boundaryDate(next.project?.endDate),
+      name: "Project completion",
+      sourceRefs: next.project?.endDate?.sourceRefs || [],
+    },
+  ];
+  next.events ||= [];
+  next.obligations ||= [];
+  next.planItems ||= [];
+  for (const boundary of boundaries) {
+    if (!boundary.date) continue;
+    const pattern = boundaryPatterns[boundary.key];
+    next.events = mergeBoundaryAliases(next.events, boundary.date, pattern);
+    next.planItems = mergeBoundaryAliases(
+      next.planItems,
+      boundary.date,
+      pattern,
+    );
+    next.obligations = mergeBoundaryObligations(
+      next.obligations,
+      boundary.date,
+      boundary.key,
+      boundary.sourceRefs,
+    );
+    const hasMilestone = next.planItems.some(
+      (item) =>
+        item.kind === "Milestone" &&
+        dateOnly(item.startDate) === boundary.date &&
+        pattern.test(String(item.name || "")),
+    );
+    if (!hasMilestone && boundary.sourceRefs.length) {
+      next.planItems.push({
+        id: `plan-boundary-${sha256(`${boundary.key}:${boundary.date}`).slice(0, 20)}`,
+        name: boundary.name,
+        description: `Contractual ${boundary.key} boundary for the supported project period.`,
+        kind: "Milestone",
+        workstream: "Project governance",
+        phase: boundary.key === "start" ? "Mobilisation" : "Closure",
+        ownerId: null,
+        ownerRole: null,
+        startDate: boundary.date,
+        endDate: boundary.date,
+        status: "Planned",
+        progress: 0,
+        dependencyIds: [],
+        reportable: true,
+        dateBasis: "EXACT",
+        assertionType: "EXPLICIT",
+        sourceRefs: boundary.sourceRefs,
+        reviewStatus: "NOT_REQUIRED",
+        weight: 1,
+      });
+    }
+  }
+  return next;
 }
 
 function planningActivitiesWithDeterministicControls(
@@ -1170,7 +1331,7 @@ export function reconcileSpecialistResults(
           ...document,
           documentType: "EXECUTED_CONTRACT",
           reason:
-            "Recipient grant funding agreement between Nottingham City Council and Medilink Midlands",
+            "Recipient agreement identified as the governing awarded-project contract",
         }
       : upstreamAssetIds.has(document.assetId)
         ? {
@@ -1400,6 +1561,10 @@ export function reconcileSpecialistResults(
     sourceUnits,
   );
   proposal.project = repairProposalSourceRefs(project, sourceUnits);
+  const boundaryNormalized = normalizeProjectBoundaryMilestones(proposal);
+  proposal.events = boundaryNormalized.events;
+  proposal.obligations = boundaryNormalized.obligations;
+  proposal.planItems = boundaryNormalized.planItems;
 
   for (const [field, value] of Object.entries(project)) {
     if (!validDate(value.value) && ["startDate", "endDate"].includes(field)) {
@@ -1880,7 +2045,7 @@ export async function runContractAgentPipeline(
       ...accountingIssues(manifest, units),
       ...detectSourceWordingIssues(units),
       ...verifySourceBackedProposal(pipelineResult.proposal, units),
-      ...validateOperationalPlan(pipelineResult.proposal),
+      ...validateProposalConsistency(pipelineResult.proposal),
     ];
     await updateStage(
       db,

@@ -155,11 +155,13 @@ function planDerivedFields(items = []) {
         ) / deliveryItems.length,
       )
     : 0;
-  const planHealth = items.some((item) => item.status === "Blocked")
-    ? "Blocked"
-    : items.some((item) => item.status === "At risk")
-      ? "At risk"
-      : "On track";
+  const planHealth = !items.length
+    ? "Watch"
+    : items.some((item) => item.status === "Blocked")
+      ? "Blocked"
+      : items.some((item) => item.status === "At risk")
+        ? "At risk"
+        : "On track";
   const nextMilestone = items
     .filter((item) => item.kind === "Milestone" && item.status !== "Complete")
     .sort((a, b) => new Date(a.startDate) - new Date(b.startDate))[0];

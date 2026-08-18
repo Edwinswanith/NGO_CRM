@@ -724,6 +724,24 @@ describe("specialist reconciliation and verification", () => {
               venue: null,
               sourceRefs: [ref("source-contract-period")],
             },
+            {
+              kind: "MILESTONE",
+              title: "Grant Period",
+              obligationTitle: null,
+              startDate: "2026-03-31",
+              endDate: "2026-03-31",
+              venue: null,
+              sourceRefs: [ref("source-contract-period")],
+            },
+            {
+              kind: "MILESTONE",
+              title: "Project Planned End Date",
+              obligationTitle: null,
+              startDate: "2026-03-31",
+              endDate: "2026-03-31",
+              venue: null,
+              sourceRefs: [],
+            },
           ],
         },
         planning: {
@@ -806,6 +824,7 @@ describe("specialist reconciliation and verification", () => {
     ]);
     expect(reconciled.proposal.obligations.map((item) => item.title)).toEqual([
       "Project commencement",
+      "Grant Period",
     ]);
     expect(reconciled.proposal.project.managerId).toMatchObject({
       value: null,
@@ -833,6 +852,8 @@ describe("specialist reconciliation and verification", () => {
     );
     expect(reconciled.proposal.planItems.map((item) => item.name)).toEqual([
       "Deliver one-to-one innovation support",
+      "Project commencement",
+      "Project completion",
     ]);
     expect(
       reconciled.profile.documents.find(

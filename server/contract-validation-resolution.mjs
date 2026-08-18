@@ -29,10 +29,12 @@ function targetAtPath(proposal, path) {
   if (!section || rest.length)
     throw new Error("The validation path is not supported");
   if (section === "finance" && key === undefined) {
-    if (!proposal.finance) throw new Error("The finance record no longer exists");
+    if (!proposal.finance)
+      throw new Error("The finance record no longer exists");
     return { section: "finance", key: null, target: proposal.finance };
   }
-  if (key === undefined) throw new Error("The validation path is not supported");
+  if (key === undefined)
+    throw new Error("The validation path is not supported");
   if (section === "project") {
     const target = proposal.project?.[key];
     if (!target) throw new Error("The project field no longer exists");
@@ -57,8 +59,11 @@ function targetPhrases(target) {
     target?.evidence,
     target?.code,
   ];
-  return [...new Set(values.map((value) => String(value || "").trim()).filter(Boolean))]
-    .sort((left, right) => right.length - left.length);
+  return [
+    ...new Set(
+      values.map((value) => String(value || "").trim()).filter(Boolean),
+    ),
+  ].sort((left, right) => right.length - left.length);
 }
 
 function locatorLabel(unit) {
@@ -71,14 +76,20 @@ function locatorLabel(unit) {
 }
 
 function exactExcerpt(sourceText, phrases) {
-  const compactSource = String(sourceText || "").replace(/\s+/g, " ").trim();
+  const compactSource = String(sourceText || "")
+    .replace(/\s+/g, " ")
+    .trim();
   const compactLower = compactSource.toLowerCase();
   for (const phrase of phrases) {
     const compactPhrase = String(phrase).replace(/\s+/g, " ").trim();
-    if (compactPhrase.length >= 12 && compactLower.includes(compactPhrase.toLowerCase()))
+    if (
+      compactPhrase.length >= 12 &&
+      compactLower.includes(compactPhrase.toLowerCase())
+    )
       return compactSource.slice(
         compactLower.indexOf(compactPhrase.toLowerCase()),
-        compactLower.indexOf(compactPhrase.toLowerCase()) + compactPhrase.length,
+        compactLower.indexOf(compactPhrase.toLowerCase()) +
+          compactPhrase.length,
       );
   }
   return compactSource.slice(0, 500);
@@ -88,7 +99,8 @@ function rankUnit(unit, phrases) {
   const source = normalized(unit.text);
   if (!source) return { score: 0, matchType: "NO_MATCH" };
   const exact = phrases.find(
-    (phrase) => normalized(phrase).length >= 12 && source.includes(normalized(phrase)),
+    (phrase) =>
+      normalized(phrase).length >= 12 && source.includes(normalized(phrase)),
   );
   if (exact) return { score: 1, matchType: "EXACT" };
   const sourceTokens = meaningfulTokens(source);
@@ -96,7 +108,9 @@ function rankUnit(unit, phrases) {
   for (const phrase of phrases) {
     const tokens = meaningfulTokens(phrase);
     if (!tokens.size) continue;
-    const overlap = [...tokens].filter((token) => sourceTokens.has(token)).length;
+    const overlap = [...tokens].filter((token) =>
+      sourceTokens.has(token),
+    ).length;
     best = Math.max(best, overlap / tokens.size);
   }
   return {
@@ -106,7 +120,10 @@ function rankUnit(unit, phrases) {
 }
 
 function sourceRefFromUnit(unit, excerpt) {
-  const exact = String(excerpt || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  const exact = String(excerpt || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 500);
   return {
     sourceUnitId: unit._id,
     assetId: unit.assetId,
@@ -159,12 +176,44 @@ export function applyValidationResolution(
   const actorId = actor?._id;
   if (!actorId) throw new Error("A review actor is required");
 
+  if (resolution.decision === "ACCEPT_DISCREPANCY") {
+    if (section !== "targetProfile")
+      throw new Error(
+        "Only a documented contract-value discrepancy can be accepted this way",
+      );
+    const conflictNote = target.reviewNote;
+    const matchingTargets = (next.targetProfile || []).filter(
+      (candidate) =>
+        candidate.status === "SOURCE_CONFLICT" &&
+        normalized(candidate.reviewNote) === normalized(conflictNote),
+    );
+    if (!matchingTargets.length)
+      throw new Error("The documented discrepancy no longer exists");
+    for (const candidate of matchingTargets) {
+      candidate.origin = "HUMAN";
+      candidate.humanConfirmedBy = actorId;
+      candidate.humanConfirmedAt = now;
+      candidate.compositeConfidence = 1;
+      candidate.status = "HUMAN_CONFIRMED";
+      candidate.resolutionStatus = "HUMAN_PROVIDED";
+      candidate.resolutionDecision = "ACCEPT_DISCREPANCY";
+      candidate.sourceConflictNote = candidate.sourceConflictNote || conflictNote;
+      candidate.resolutionReason = resolution.reason;
+      candidate.reviewNote = resolution.reason;
+      candidate.reviewedBy = actorId;
+      candidate.reviewedAt = now;
+    }
+    return next;
+  }
+
   if (resolution.decision === "USE_SOURCE") {
     const unit = sourceUnits.find(
       (candidate) => candidate._id === resolution.sourceUnitId,
     );
     if (!unit) throw new Error("The selected source unit is not available");
-    const suggestion = suggestValidationSources(next, resolution.path, [unit])[0];
+    const suggestion = suggestValidationSources(next, resolution.path, [
+      unit,
+    ])[0];
     if (!suggestion)
       throw new Error("The selected source does not support this item");
     const sourceRef = sourceRefFromUnit(unit, suggestion.excerpt);
@@ -186,9 +235,14 @@ export function applyValidationResolution(
     target.humanConfirmedAt = now;
     target.compositeConfidence = 1;
     target.resolutionStatus = "HUMAN_PROVIDED";
-    target.sourceRefs = [];
-    if ("status" in target)
-      target.status = target.value === null || target.value === "" ? "MISSING" : "EXPLICIT";
+    if (section === "targetProfile") {
+      target.status = "HUMAN_CONFIRMED";
+    } else {
+      target.sourceRefs = [];
+    }
+    if (section !== "targetProfile" && "status" in target)
+      target.status =
+        target.value === null || target.value === "" ? "MISSING" : "EXPLICIT";
   } else if (resolution.decision === "EXCLUDE") {
     if (section === "project" || section === "finance")
       throw new Error("Core project and finance fields cannot be excluded");

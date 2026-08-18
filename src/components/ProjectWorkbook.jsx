@@ -220,11 +220,7 @@ export function ProjectWorkbook({ projectId, currentUser, showToast }) {
         body: { adapter },
       });
       await openPrivateAsset(response.data.assetId);
-      showToast(
-        adapter === "medilink-ukspf-v1"
-          ? "Medilink/UKSPF workbook generated and validated"
-          : "Dynamic workbook generated and validated",
-      );
+      showToast("Source-backed workbook generated and validated");
     } catch (reason) {
       showToast(reason.message, "danger");
     } finally {
@@ -240,23 +236,13 @@ export function ProjectWorkbook({ projectId, currentUser, showToast }) {
         title="Live reporting workbook"
         subtitle={`CRM projection · generated ${new Date(projection.generatedAt).toLocaleString("en-GB")}`}
         action={
-          <div className="action-row">
-            <Button
-              variant="secondary"
-              icon={DownloadSimple}
-              disabled={Boolean(busy)}
-              onClick={() => exportWorkbook("medilink-ukspf-v1")}
-            >
-              Medilink / UKSPF
-            </Button>
-            <Button
-              icon={DownloadSimple}
-              disabled={Boolean(busy)}
-              onClick={() => exportWorkbook("dynamic-v1")}
-            >
-              Dynamic XLSX
-            </Button>
-          </div>
+          <Button
+            icon={DownloadSimple}
+            disabled={Boolean(busy)}
+            onClick={() => exportWorkbook("dynamic-v1")}
+          >
+            Export XLSX
+          </Button>
         }
       >
         <div
